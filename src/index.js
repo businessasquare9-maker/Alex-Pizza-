@@ -3684,7 +3684,7 @@ async function readTenantVapiSystemPrompt(env, tenantId) {
 async function updateTenantVapiSystemPrompt(env, tenantId, input) {
   const prompt = typeof input?.system_prompt === 'string' ? input.system_prompt.trim() : '';
   if (!prompt) throw new AppError('System prompt cannot be empty.', 'system_prompt_required', 400);
-  if (prompt.length > 40000) throw new AppError('System prompt must be 40,000 characters or fewer.', 'system_prompt_too_long', 413);
+  if (prompt.length > 30000) throw new AppError('System prompt must be 30,000 characters or fewer.', 'system_prompt_too_long', 413);
   const firstMessage = typeof input?.first_message === 'string' ? input.first_message.trim() : undefined;
   if (firstMessage !== undefined && firstMessage.length > 1200) throw new AppError('First message must be 1,200 characters or fewer.', 'first_message_too_long', 400);
   const assistantId = await resolveTenantVapiAssistantId(env, tenantId);
