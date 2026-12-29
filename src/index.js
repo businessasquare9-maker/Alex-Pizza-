@@ -523,6 +523,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
 const SCHEMA_STATEMENTS = [
   'CREATE TABLE IF NOT EXISTS `tenants` (`tenant_id` TEXT NOT NULL PRIMARY KEY, `name` TEXT, `timezone` TEXT, `status` TEXT NOT NULL DEFAULT \'active\', `suspended_reason` TEXT, `dashboard_token_hash` TEXT, `dashboard_token_created_at` TEXT, `created_at` TEXT, `updated_at` TEXT)',
   'CREATE TABLE IF NOT EXISTS `business_settings` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `setting_key` TEXT, `setting_value` TEXT, `created_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
+  'CREATE TABLE IF NOT EXISTS `tenant_vapi_assistants` (`tenant_id` TEXT NOT NULL PRIMARY KEY, `assistant_id` TEXT NOT NULL, `created_at` TEXT, `updated_at` TEXT)',
   'CREATE TABLE IF NOT EXISTS `audit_log` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `event` TEXT, `details` TEXT, `created_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
   'CREATE TABLE IF NOT EXISTS `integration_status` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `provider` TEXT, `status` TEXT, `details` TEXT, `created_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
   'CREATE TABLE IF NOT EXISTS `menu_items` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `sku` TEXT, `name` TEXT NOT NULL, `category` TEXT, `size` TEXT, `flavor` TEXT, `price_cents` INTEGER NOT NULL DEFAULT 0, `price` REAL, `active` INTEGER NOT NULL DEFAULT 1, `pos_variant_id` TEXT, `created_at` TEXT, `updated_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
@@ -3623,6 +3624,94 @@ async function requireManagerDashboardAuth(request, env) {
   if (!(await secureEqual(supplied, expected))) throw new AppError('Unauthorized manager dashboard request.', 'unauthorized', 401);
 }
 
+async function resolveTenantVapiAssistantId(env, tenantId) {
+  await ensureSchema(env);
+  const saved = await env.DB.prepare(
+    'SELECT `assistant_id` FROM `tenant_vapi_assistants` WHERE `tenant_id` = ? LIMIT 1'
+  ).bind(tenantId).first();
+  const assistantId = clean(saved?.assistant_id || (tenantId === DEFAULT_TENANT ? envValue(env, ENV_KEYS.vapiAssistantId) : ''), 80);
+  if (!assistantId) throw new AppError('No Vapi assistant is assigned to this tenant. Ask the provider administrator to configure its Vapi Assistant ID.', 'vapi_assistant_not_assigned', 409);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(assistantId)) {
+    throw new AppError('The saved Vapi Assistant ID is invalid.', 'invalid_vapi_assistant_id', 400);
+  }
+  return assistantId;
+}
+async function saveTenantVapiAssistantId(env, tenantId, assistantId) {
+  const value = clean(assistantId || '', 80);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)) {
+    throw new AppError('A valid Vapi Assistant ID is required.', 'invalid_vapi_assistant_id', 400);
+  }
+  await env.DB.prepare(
+    'INSERT INTO `tenant_vapi_assistants` (`tenant_id`, `assistant_id`, `created_at`, `updated_at`) VALUES (?, ?, ?, ?) ON CONFLICT(`tenant_id`) DO UPDATE SET `assistant_id` = excluded.`assistant_id`, `updated_at` = excluded.`updated_at`'
+  ).bind(tenantId, value, nowIso(), nowIso()).run();
+  return value;
+}
+async function vapiAssistantRequest(env, assistantId, method, payload) {
+  const apiKey = envValue(env, ENV_KEYS.vapiApiKey);
+  if (!apiKey) throw new AppError('Vapi private API key is not configured on the backend Worker.', 'vapi_api_key_missing', 503);
+  const response = await fetchWithTimeout('https://api.vapi.ai/assistant/' + encodeURIComponent(assistantId), {
+    method,
+    headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json', ...(payload ? { 'Content-Type': 'application/json' } : {}) },
+    ...(payload ? { body: JSON.stringify(payload) } : {})
+  }, 15000);
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    throw new AppError('Vapi assistant request failed: ' + clean(data.message || data.error || ('HTTP ' + response.status), 180),
+      'vapi_assistant_request_failed', 502, { provider_status: response.status });
+  }
+  return data;
+}
+function vapiPromptSnapshot(assistant) {
+  const messages = Array.isArray(assistant?.model?.messages) ? assistant.model.messages : [];
+  const system = messages.find(message => message?.role === 'system');
+  const toolIds = Array.isArray(assistant?.model?.toolIds) ? assistant.model.toolIds : [];
+  const tools = Array.isArray(assistant?.model?.tools) ? assistant.model.tools : [];
+  return {
+    assistant_id: assistant.id,
+    assistant_name: assistant.name || 'Vapi assistant',
+    system_prompt: typeof system?.content === 'string' ? system.content : '',
+    first_message: typeof assistant.firstMessage === 'string' ? assistant.firstMessage : '',
+    tool_count: toolIds.length + tools.length,
+    updated_at: assistant.updatedAt || null
+  };
+}
+async function readTenantVapiSystemPrompt(env, tenantId) {
+  const assistantId = await resolveTenantVapiAssistantId(env, tenantId);
+  const assistant = await vapiAssistantRequest(env, assistantId, 'GET');
+  return { ok: true, tenant_id: tenantId, ...vapiPromptSnapshot(assistant) };
+}
+async function updateTenantVapiSystemPrompt(env, tenantId, input) {
+  const prompt = typeof input?.system_prompt === 'string' ? input.system_prompt.trim() : '';
+  if (!prompt) throw new AppError('System prompt cannot be empty.', 'system_prompt_required', 400);
+  if (prompt.length > 40000) throw new AppError('System prompt must be 40,000 characters or fewer.', 'system_prompt_too_long', 413);
+  const firstMessage = typeof input?.first_message === 'string' ? input.first_message.trim() : undefined;
+  if (firstMessage !== undefined && firstMessage.length > 1200) throw new AppError('First message must be 1,200 characters or fewer.', 'first_message_too_long', 400);
+  const assistantId = await resolveTenantVapiAssistantId(env, tenantId);
+  const current = await vapiAssistantRequest(env, assistantId, 'GET');
+  if (!current.model || typeof current.model !== 'object') throw new AppError('The selected Vapi assistant has no readable model configuration.', 'vapi_model_missing', 409);
+  const messages = Array.isArray(current.model.messages) ? [...current.model.messages] : [];
+  const systemIndex = messages.findIndex(message => message?.role === 'system');
+  if (systemIndex >= 0) messages[systemIndex] = { ...messages[systemIndex], content: prompt };
+  else messages.unshift({ role: 'system', content: prompt });
+  const beforeToolIds = Array.isArray(current.model.toolIds) ? [...current.model.toolIds] : [];
+  const payload = { model: { ...current.model, messages } };
+  if (firstMessage !== undefined) payload.firstMessage = firstMessage;
+  const updated = await vapiAssistantRequest(env, assistantId, 'PATCH', payload);
+  const verified = await vapiAssistantRequest(env, assistantId, 'GET');
+  const snapshot = vapiPromptSnapshot(verified);
+  const afterToolIds = Array.isArray(verified?.model?.toolIds) ? verified.model.toolIds : [];
+  if (snapshot.system_prompt !== prompt || beforeToolIds.join('|') !== afterToolIds.join('|')) {
+    throw new AppError('Vapi accepted the update but read-back verification did not match. Check the assistant in Vapi before relying on this prompt.', 'vapi_prompt_verification_failed', 502);
+  }
+  await audit(env, tenantId, 'vapi_system_prompt_updated', {
+    assistant_id: assistantId, prompt_characters: prompt.length,
+    tool_ids_preserved: true, tool_count: afterToolIds.length,
+    first_message_updated: firstMessage !== undefined
+  });
+  return { ok: true, tenant_id: tenantId, ...snapshot, saved: true, tool_ids_preserved: true };
+}
+
 function managerDashboardHtml() {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Alex Pizza Manager Dashboard</title><style>
   body{font:16px system-ui,sans-serif;max-width:980px;margin:32px auto;padding:0 16px;color:#222}h1{font-size:26px}input,button{font:inherit;padding:10px;margin:5px 4px 5px 0}input{max-width:100%;box-sizing:border-box}button{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f4f4;padding:14px;border-radius:8px}.row{display:flex;gap:8px;flex-wrap:wrap}#status{margin:12px 0}
@@ -3683,6 +3772,15 @@ async function handleAdmin(request, env, url, path) {
     return json(request, env, { ok: true, tenants: tenants.results || [], monthly_usage: usage.results || [], invoices: invoices.results || [], exported_at: nowIso() });
   }
   const tenantId = adminTenant(request, url, body);
+
+  if (path === '/admin/vapi-system-prompt') {
+    await ensureTenantRecord(env, tenantId);
+    const operation = clean(body.operation || 'load', 20).toLowerCase();
+    if (body.assistant_id) await saveTenantVapiAssistantId(env, tenantId, body.assistant_id);
+    if (operation === 'load') return json(request, env, await readTenantVapiSystemPrompt(env, tenantId));
+    if (operation === 'save') return json(request, env, await updateTenantVapiSystemPrompt(env, tenantId, body));
+    throw new AppError('operation must be load or save.', 'invalid_vapi_prompt_operation', 400);
+  }
 
   if (path === '/admin/issue-client-token') {
     const tenantId = adminTenant(request, url, body);
@@ -4023,6 +4121,18 @@ async function handleFetch(request, env, ctx) {
         return new Response(JSON.stringify(result, null, 2), { status: 200, headers: { ...responseHeaders(request, env), 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="${tenantId}-dashboard-export.json"` } });
       }
       return json(request, env, result);
+    }
+
+    if (path === '/manager/vapi/system-prompt') {
+      await requireManagerDashboardAuth(request, env);
+      const tenantId = DEFAULT_TENANT;
+      await ensureTenantRecord(env, tenantId);
+      if (request.method === 'GET') return json(request, env, await readTenantVapiSystemPrompt(env, tenantId));
+      if (request.method === 'PATCH') {
+        const body = await readJson(request, env);
+        return json(request, env, await updateTenantVapiSystemPrompt(env, tenantId, body));
+      }
+      return json(request, env, { ok: false, error: 'Method not allowed', code: 'method_not_allowed' }, 405, { Allow: 'GET, PATCH' });
     }
 
     if (path === '/manager/data' || path === '/manager/export') {
