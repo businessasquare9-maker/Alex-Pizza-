@@ -32,3 +32,26 @@ class_name = "BookingCalendarWorkflow"
 
 [triggers]
 crons = ["17 10 * * *"]
+
+[previews.vars]
+BUSINESS_PHONE = "+923250904631"
+ZOHO_CUSTOMER_ID = "943262535"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_id = "c721e81a-0c7a-47f3-bc47-eabe38f2bcb2"
+
+[previews.observability]
+enabled = true
+head_sampling_rate = 1
+
+[previews.observability.issues]
+enabled = false
+
+[previews.observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[previews.observability.traces]
