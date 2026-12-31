@@ -6,7 +6,7 @@ const source = fs.readFileSync(workerPath, 'utf8');
 const moduleSource = source.replace(
   "import { WorkflowEntrypoint } from 'cloudflare:workers';",
   "class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-) + '\nexport { businessConfig, formatHour, isWithinBusinessHours, TOOL_CATALOG, resolveToolName, makeId, syncAndReplaceD1Menu, getMenuRows, findMenuItemsBySku, checkAvailability };\n';
+) + '\nexport { businessConfig, formatHour, isWithinBusinessHours, TOOL_CATALOG, resolveToolName, makeId, syncAndReplaceD1Menu, getMenuRows, findMenuItemsBySku, checkAvailability, SIGNALWIRE_MCP_TOOLS };\n';
 
 const temp = new URL('./.verify-worker.mjs', import.meta.url);
 fs.writeFileSync(temp, moduleSource);
@@ -44,6 +44,18 @@ try {
   assert.equal(worker.resolveToolName('calculate_order_tool'), 'calculate_order_tool');
   assert.equal(worker.resolveToolName('check_order_status'), 'get_order_status');
   assert.equal(worker.makeId(8).length, 8);
+  // SignalWire MCP is a separate authenticated surface; it must not change Vapi's existing tool catalog.
+  const expectedSignalWireTools = [
+    'signalwire_send_sms', 'signalwire_start_call', 'signalwire_list_calls',
+    'signalwire_get_call', 'signalwire_end_call', 'signalwire_list_messages',
+    'alex_pizza_health', 'alex_pizza_vapi_tool_catalog'
+  ];
+  assert.deepEqual(worker.SIGNALWIRE_MCP_TOOLS.map(tool => tool.name), expectedSignalWireTools);
+  for (const tool of worker.SIGNALWIRE_MCP_TOOLS) {
+    assert.equal(tool.inputSchema.type, 'object');
+    assert.doesNotThrow(() => JSON.stringify(tool.inputSchema));
+  }
+
 
   // D1 mock confirms that the existing price_cents / size / flavor menu is read without replacement.
   const menuColumns = [
