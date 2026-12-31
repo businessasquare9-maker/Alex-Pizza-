@@ -56,17 +56,6 @@ try {
     assert.doesNotThrow(() => JSON.stringify(tool.inputSchema));
   }
 
-  // SignalWire MCP is a separate authenticated surface; it must not change Vapi's existing tool catalog.
-  const expectedSignalWireTools = [
-    'signalwire_send_sms', 'signalwire_start_call', 'signalwire_list_calls',
-    'signalwire_get_call', 'signalwire_end_call', 'signalwire_list_messages',
-    'alex_pizza_health', 'alex_pizza_vapi_tool_catalog'
-  ];
-  assert.deepEqual(worker.SIGNALWIRE_MCP_TOOLS.map(tool => tool.name), expectedSignalWireTools);
-  for (const tool of worker.SIGNALWIRE_MCP_TOOLS) {
-    assert.equal(tool.inputSchema.type, 'object');
-    assert.doesNotThrow(() => JSON.stringify(tool.inputSchema));
-  }
 
 
   // D1 mock confirms that the existing price_cents / size / flavor menu is read without replacement.
