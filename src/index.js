@@ -4075,12 +4075,151 @@ function deliveryMode(env) {
   return envValue(env, ENV_KEYS.webhookUrl) ? 'webhook' : 'none';
 }
 
+
+// ===== SignalWire MCP bridge (separate from the existing Vapi tool catalog) =====
+const SIGNALWIRE_MCP_TOOLS = [
+  { name: 'signalwire_send_sms', description: 'Send one SMS from a SignalWire-owned E.164 number. This sends a real message; use only after the user has explicitly requested the message and confirmed its recipient and text.', inputSchema: { type: 'object', properties: { from: { type: 'string', description: 'SignalWire-owned sender number in E.164 format.' }, to: { type: 'string', description: 'Recipient number in E.164 format.' }, body: { type: 'string', minLength: 1, maxLength: 1600 } }, required: ['from', 'to', 'body'], additionalProperties: false } },
+  { name: 'signalwire_start_call', description: 'Start one real outbound SignalWire voice call using an existing public HTTPS cXML application URL. This places a chargeable call; require explicit user authorization and confirmed from/to numbers before calling.', inputSchema: { type: 'object', properties: { from: { type: 'string', description: 'SignalWire-owned caller ID in E.164 format.' }, to: { type: 'string', description: 'Destination E.164 phone number or SIP URI.' }, url: { type: 'string', description: 'Existing HTTPS cXML voice application URL that controls the call.' }, status_callback: { type: 'string', description: 'Optional HTTPS callback URL for call status events.' }, timeout: { type: 'integer', minimum: 5, maximum: 120 } }, required: ['from', 'to', 'url'], additionalProperties: false } },
+  { name: 'signalwire_list_calls', description: 'Read recent SignalWire call records. Does not initiate or change calls.', inputSchema: { type: 'object', properties: { page_size: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
+  { name: 'signalwire_get_call', description: 'Read one SignalWire call record by its Call SID.', inputSchema: { type: 'object', properties: { call_sid: { type: 'string', minLength: 36, maxLength: 36 } }, required: ['call_sid'], additionalProperties: false } },
+  { name: 'signalwire_end_call', description: 'End an active SignalWire call. This interrupts a live call; require explicit user authorization and confirm the Call SID before executing.', inputSchema: { type: 'object', properties: { call_sid: { type: 'string', minLength: 36, maxLength: 36 } }, required: ['call_sid'], additionalProperties: false } },
+  { name: 'signalwire_list_messages', description: 'Read recent SignalWire SMS/MMS message records. Does not send messages.', inputSchema: { type: 'object', properties: { page_size: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } },
+  { name: 'alex_pizza_health', description: 'Read the live health endpoint of the existing Alex Pizza calling-agent Worker. Read-only; does not change configuration or place calls.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'alex_pizza_vapi_tool_catalog', description: 'Read the existing Alex Pizza Vapi HTTP tool catalog using the Worker’s existing tool secret. This is read-only and never creates, updates, attaches, or duplicates Vapi tools.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
+];
+
+function signalwireMcpResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } });
+}
+function signalwireMcpError(id, code, message) {
+  return signalwireMcpResponse({ jsonrpc: '2.0', id, error: { code, message } });
+}
+function signalwireCallSid(value) {
+  const sid = clean(value || '', 36);
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sid)) {
+    throw new AppError('A valid SignalWire Call SID is required.', 'invalid_call_sid', 400);
+  }
+  return sid;
+}
+async function signalwireMcpApi(env, path, init = {}) {
+  const sw = signalwireConfig(env);
+  if (!sw) throw new AppError('SignalWire credentials are not fully configured in Cloudflare.', 'signalwire_not_configured', 503);
+  const headers = new Headers(init.headers || {});
+  headers.set('Authorization', 'Basic ' + btoa(sw.project + ':' + sw.token));
+  headers.set('Accept', 'application/json');
+  const response = await fetchWithTimeout('https://' + sw.space + path, { ...init, headers }, 12000);
+  let data = {};
+  try { data = await response.json(); } catch {}
+  if (!response.ok) {
+    throw new AppError(clean(data.message || data.error_message || ('SignalWire API returned HTTP ' + response.status), 220), 'signalwire_api_error', response.status >= 500 ? 502 : response.status);
+  }
+  return data;
+}
+async function signalwireMcpTool(name, args, env, origin) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+  const project = envValue(env, ENV_KEYS.signalwireProject);
+  const callsPath = '/api/laml/2010-04-01/Accounts/' + encodeURIComponent(project);
+  if (name === 'signalwire_send_sms') {
+    const from = normalizePhone(args.from);
+    const to = normalizePhone(args.to);
+    const body = clean(args.body || '', 1600);
+    if (!from || !to || !body) throw new AppError('Valid E.164 from/to numbers and a non-empty SMS body are required.', 'invalid_sms_input', 400);
+    const form = new URLSearchParams({ From: from, To: to, Body: body });
+    const data = await signalwireMcpApi(env, callsPath + '/Messages.json', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString() });
+    return { ok: true, sid: data.sid || null, status: data.status || 'accepted', to: data.to || to, from: data.from || from };
+  }
+  if (name === 'signalwire_start_call') {
+    const from = normalizePhone(args.from);
+    const to = clean(args.to || '', 180);
+    if (!from || !to) throw new AppError('A valid E.164 caller ID and destination are required.', 'invalid_call_input', 400);
+    const voiceUrl = assertHttpsUrl(args.url, 'voice_application_url_must_be_https');
+    const form = new URLSearchParams({ From: from, To: to, Url: voiceUrl, Timeout: String(Math.max(5, Math.min(120, Number(args.timeout) || 60))) });
+    if (args.status_callback) form.set('StatusCallback', assertHttpsUrl(args.status_callback, 'status_callback_must_be_https'));
+    form.set('StatusCallbackEvent', 'initiated ringing answered completed');
+    const data = await signalwireMcpApi(env, callsPath + '/Calls.json', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString() });
+    return { ok: true, call_sid: data.sid || null, status: data.status || 'queued', from: data.from || from, to: data.to || to, direction: data.direction || 'outbound-api' };
+  }
+  if (name === 'signalwire_list_calls') {
+    const size = Math.max(1, Math.min(50, Math.floor(Number(args.page_size) || 20)));
+    const data = await signalwireMcpApi(env, callsPath + '/Calls.json?PageSize=' + size);
+    return { calls: (data.calls || []).map(x => ({ sid: x.sid, from: x.from, to: x.to, status: x.status, direction: x.direction, start_time: x.start_time, end_time: x.end_time, duration: x.duration, price: x.price, price_unit: x.price_unit })), page: data.page ?? null, page_size: size };
+  }
+  if (name === 'signalwire_get_call') {
+    const sid = signalwireCallSid(args.call_sid);
+    const data = await signalwireMcpApi(env, callsPath + '/Calls/' + encodeURIComponent(sid) + '.json');
+    return { sid: data.sid, from: data.from, to: data.to, status: data.status, direction: data.direction, start_time: data.start_time, end_time: data.end_time, duration: data.duration, price: data.price, price_unit: data.price_unit, answered_by: data.answered_by, sip_result_code: data.sip_result_code };
+  }
+  if (name === 'signalwire_end_call') {
+    const sid = signalwireCallSid(args.call_sid);
+    const form = new URLSearchParams({ Status: 'completed' });
+    const data = await signalwireMcpApi(env, callsPath + '/Calls/' + encodeURIComponent(sid) + '.json', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form.toString() });
+    return { ok: true, sid: data.sid || sid, status: data.status || 'completed' };
+  }
+  if (name === 'signalwire_list_messages') {
+    const size = Math.max(1, Math.min(50, Math.floor(Number(args.page_size) || 20)));
+    const data = await signalwireMcpApi(env, callsPath + '/Messages.json?PageSize=' + size);
+    return { messages: (data.messages || []).map(x => ({ sid: x.sid, from: x.from, to: x.to, status: x.status, direction: x.direction, date_sent: x.date_sent, error_code: x.error_code, error_message: x.error_message })), page: data.page ?? null, page_size: size };
+  }
+  if (name === 'alex_pizza_health') {
+    const base = envValue(env, ['ALEX_PIZZA_WORKER_URL']) || origin;
+    const healthUrl = new URL('/health', base).toString();
+    const response = await fetchWithTimeout(healthUrl, { method: 'GET', headers: { Accept: 'application/json' } }, 10000);
+    let data = {}; try { data = await response.json(); } catch {}
+    if (!response.ok) throw new AppError('Alex Pizza health check returned HTTP ' + response.status, 'alex_pizza_health_failed', 502);
+    return data;
+  }
+  if (name === 'alex_pizza_vapi_tool_catalog') {
+    const secret = envValue(env, ENV_KEYS.toolSecret);
+    if (!secret) throw new AppError('Alex Pizza Vapi tool authentication is not configured.', 'alex_pizza_tool_auth_unconfigured', 503);
+    const syntheticRequest = new Request(new URL('/vapi/alex-pizza/tools', origin).toString(), { method: 'GET', headers: { 'x-agent-tool-secret': secret } });
+    const response = await handleToolCatalog(syntheticRequest, env, DEFAULT_TENANT);
+    const data = await response.json();
+    if (!response.ok) throw new AppError(data.error || 'Unable to read the Vapi tool catalog.', 'alex_pizza_vapi_catalog_failed', response.status);
+    return data;
+  }
+  throw new AppError('Unknown SignalWire MCP tool: ' + clean(name, 100), 'unknown_tool', 404);
+}
+async function handleSignalWireMcp(request, env, origin) {
+  const expected = envValue(env, ['SIGNALWIRE_MCP_API_KEY']);
+  const supplied = request.headers.get('x-signalwire-mcp-key') || '';
+  if (!expected) return signalwireMcpResponse({ error: 'SignalWire MCP authentication is not configured.' }, 503);
+  if (!(await secureEqual(supplied, expected))) return signalwireMcpResponse({ error: 'Unauthorized.' }, 401);
+  if (request.method !== 'POST') return signalwireMcpResponse({ error: 'Streamable HTTP MCP accepts POST requests only.' }, 405);
+  const contentType = request.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) return signalwireMcpResponse({ error: 'Content-Type must be application/json.' }, 415);
+  let message;
+  try { message = await request.json(); } catch { return signalwireMcpError(null, -32700, 'Parse error'); }
+  if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return signalwireMcpError(message?.id ?? null, -32600, 'Invalid Request');
+  if (message.method.startsWith('notifications/')) return new Response(null, { status: 202, headers: { 'Cache-Control': 'no-store' } });
+  const id = message.id ?? null;
+  if (message.method === 'initialize') {
+    const requested = message.params?.protocolVersion;
+    const protocolVersion = ['2025-03-26', '2024-11-05'].includes(requested) ? requested : '2025-03-26';
+    return signalwireMcpResponse({ jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'signalwire-telephony-alex-pizza', version: '0.1.0' } } });
+  }
+  if (message.method === 'ping') return signalwireMcpResponse({ jsonrpc: '2.0', id, result: {} });
+  if (message.method === 'tools/list') return signalwireMcpResponse({ jsonrpc: '2.0', id, result: { tools: SIGNALWIRE_MCP_TOOLS } });
+  if (message.method === 'tools/call') {
+    const name = clean(message.params?.name || '', 100);
+    try {
+      const result = await signalwireMcpTool(name, message.params?.arguments || {}, env, origin);
+      return signalwireMcpResponse({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result) }] } });
+    } catch (err) {
+      const safe = publicError(err);
+      return signalwireMcpResponse({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: JSON.stringify(safe) }] } });
+    }
+  }
+  return signalwireMcpError(id, -32601, 'Method not found');
+}
+// ===== End SignalWire MCP bridge =====
+
 async function handleFetch(request, env, ctx) {
   if (request.method === 'OPTIONS') return preflight(request, env);
   const url = new URL(request.url);
   const path = routePath(url);
 
   try {
+    if (path === '/mcp/signalwire') return await handleSignalWireMcp(request, env, url.origin);
     if (request.method === 'GET' && (path === '/' || path === '/health')) {
       return json(request, env, {
         ok: true,
