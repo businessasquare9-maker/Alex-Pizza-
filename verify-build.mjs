@@ -6,7 +6,7 @@ const source = fs.readFileSync(workerPath, 'utf8');
 const moduleSource = source.replace(
   "import { WorkflowEntrypoint } from 'cloudflare:workers';",
   "class WorkflowEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }"
-) + '\nexport { businessConfig, formatHour, isWithinBusinessHours, TOOL_CATALOG, resolveToolName, makeId, syncAndReplaceD1Menu, getMenuRows, findMenuItemsBySku, checkAvailability };\n';
+) + '\nexport { businessConfig, formatHour, isWithinBusinessHours, TOOL_CATALOG, resolveToolName, makeId, syncAndReplaceD1Menu, getMenuRows, findMenuItemsBySku, checkAvailability, validateSignalWireCompatSignature };\n';
 
 const temp = new URL('./.verify-worker.mjs', import.meta.url);
 fs.writeFileSync(temp, moduleSource);
@@ -44,6 +44,33 @@ try {
   assert.equal(worker.resolveToolName('calculate_order_tool'), 'calculate_order_tool');
   assert.equal(worker.resolveToolName('check_order_status'), 'get_order_status');
   assert.equal(worker.makeId(8).length, 8);
+
+  // SignalWire Compatibility API callback signature: URL + sorted form parameters, HMAC-SHA1, Base64.
+  const callbackUrl = 'https://calling-agent-api.businessasquare9.workers.dev/signalwire/status?tenant_id=alex-pizza&notification_id=NOT-TEST1234';
+  const callbackBody = new URLSearchParams({
+    MessageSid: 'SM-TEST-123',
+    MessageStatus: 'delivered',
+    To: '+15551234567',
+    From: '+15557654321'
+  }).toString();
+  const callbackPairs = [...new URLSearchParams(callbackBody).entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const signedPayload = callbackUrl + callbackPairs.map(([key, value]) => key + value).join('');
+  const signingKey = 'local-test-signing-key';
+  const hmacKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(signingKey),
+    { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const hmac = new Uint8Array(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(signedPayload)));
+  const signature = Buffer.from(hmac).toString('base64');
+  const callbackRequest = new Request(callbackUrl, {
+    method: 'POST', headers: { 'x-signalwire-signature': signature }
+  });
+  assert.equal(await worker.validateSignalWireCompatSignature(callbackRequest, callbackBody, signingKey), true);
+  assert.equal(await worker.validateSignalWireCompatSignature(callbackRequest, callbackBody + '&tampered=1', signingKey), false);
+  assert.match(source, /form\.set\('StatusCallback', callbackUrl\.toString\(\)\)/);
+  assert.match(source, /signalwire_callbacks_configured/);
+  assert.match(source, /statusMap = \{ queued: 'queued'.*delivered: 'delivered'/);
+  assert.match(source, /accepted: response\.ok, delivered: false/);
+  assert.match(source, /already_accepted_by_provider/);
+  assert.match(source, /path === '\/signalwire\/status'/);
 
   // D1 mock confirms that the existing price_cents / size / flavor menu is read without replacement.
   const menuColumns = [
