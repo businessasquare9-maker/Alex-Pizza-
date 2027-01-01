@@ -1935,7 +1935,7 @@ async function applyZohoMenuMapping(env, tenantId, report) {
   const posColumn = findColumn(columns, ['pos_variant_id', 'zoho_item_id', 'pos_item_id']);
   const updates = [];
   for (const row of report.rows) {
-    if (!['exact_match_ready', 'sku_match_price_override'].includes(row.status) || !row.zoho_item_id) continue;
+    if (row.status !== 'exact_match_ready' || !row.zoho_item_id) continue;
     updates.push(env.DB.prepare(
       'UPDATE "menu_items" SET ' + q(posColumn) + ' = ? WHERE ' + q(scopeColumn) +
       ' = ? AND LOWER(' + q(skuColumn) + ') = LOWER(?) AND (' + q(posColumn) + ' IS NULL OR ' + q(posColumn) + ' = ?)'
