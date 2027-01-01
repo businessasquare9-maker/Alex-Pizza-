@@ -3179,6 +3179,12 @@ async function collectManagerData(env, tenantId) {
     billing: { current_month: currentUsage, monthly_history: usage.results || [], invoices: invoices.results || [], payments: payments.results || [] } };
 }
 
+function isVapiLifecycleEvent(body) {
+  const message = body?.message && typeof body.message === 'object' ? body.message : body;
+  const type = clean(message?.type || '', 60);
+  return type === 'status-update' || type === 'end-of-call-report';
+}
+
 function routePath(url) {
   return url.pathname.replace(/[/]+$/, '') || '/';
 }
@@ -3503,7 +3509,15 @@ async function handleFetch(request, env, ctx) {
         return json(request, env, { ok: false, error: 'Method not allowed', code: 'method_not_allowed' }, 405, { Allow: 'POST' });
       }
       if (request.method === 'GET') return await handleToolCatalog(request, env, tenantId);
-      if (request.method === 'POST') return await handleVapiTools(request, env, ctx, tenantId);
+      if (request.method === 'POST') {
+        // Vapi sends assistant-level lifecycle webhooks to assistant.server.url.
+        // Keep every Function tool on its own /tools URL, but safely dispatch
+        // status and end-of-call events here when that URL is also /tools.
+        let preview = null;
+        try { preview = await request.clone().json(); } catch {}
+        if (isVapiLifecycleEvent(preview)) return await handleVapiEvents(request, env, tenantId);
+        return await handleVapiTools(request, env, ctx, tenantId);
+      }
       return json(request, env, { ok: false, error: 'Method not allowed', code: 'method_not_allowed' }, 405, { Allow: 'GET, POST' });
     }
 
