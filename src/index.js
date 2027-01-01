@@ -17,7 +17,6 @@ const WORKER_NAME = 'calling-agent-api';
 const DEFAULT_TENANT = 'alex-pizza';
 const CURRENCY = 'USD';
 const TIME_ZONE_DEFAULT = 'America/New_York';
-const ZOHO_TOKEN_URL_DEFAULT = 'https://accounts.zoho.com/oauth/v2/token';
 const GOOGLE_TOKEN_URL_DEFAULT = 'https://oauth2.googleapis.com/token';
 const GOOGLE_CALENDAR_API = 'https://www.googleapis.com/calendar/v3';
 
@@ -39,7 +38,7 @@ const SLOT_DEFAULT_MINUTES = 90;
 const ALLOWED_TABLES = new Set([
   'tenants', 'audit_log', 'bookings', 'business_settings', 'calls',
   'integration_status', 'manager_tasks', 'manager_status_checks', 'call_usage_ticks', 'menu_items', 'notifications',
-  'order_change_requests', 'order_items', 'orders', 'zoho_oauth_tokens',
+  'order_change_requests', 'order_items', 'orders',
   'monthly_call_usage', 'manual_payments', 'invoices'
 ]);
 
@@ -69,16 +68,6 @@ const ENV_KEYS = {
   signalwireToken: ['SIGNALWIRE_API_TOKEN'],
   signalwireSpace: ['SIGNALWIRE_SPACE_URL'],
   managerChannel: ['MANAGER_CHANNEL'],
-  zohoTokenUrl: ['ZOHO_TOKEN_URL', 'ZOHO_ACCOUNTS_TOKEN_URL'],
-  zohoClientId: ['ZOHO_CLIENT_ID'],
-  zohoClientSecret: ['ZOHO_CLIENT_SECRET'],
-  zohoPosUrl: ['ZOHO_POS_ORDER_URL', 'ZOHO_ORDER_WEBHOOK_URL'],
-  zohoRefreshToken: ['ZOHO_REFRESH_TOKEN'],
-  zohoTenant: ['ZOHO_TENANT_ID'],
-  zohoOrganization: ['ZOHO_ORGANIZATION_ID'],
-  zohoCustomer: ['ZOHO_CUSTOMER_ID'],
-  zohoItemIdMap: ['ZOHO_ITEM_ID_MAP'],
-  zohoApiBaseUrl: ['ZOHO_API_BASE_URL'],
   googleClientId: ['GOOGLE_CLIENT_ID'],
   googleClientSecret: ['GOOGLE_CLIENT_SECRET'],
   googleRefreshToken: ['GOOGLE_REFRESH_TOKEN'],
@@ -539,7 +528,6 @@ const SCHEMA_STATEMENTS = [
   'CREATE TABLE IF NOT EXISTS `monthly_call_usage` (`tenant_id` TEXT NOT NULL, `month` TEXT NOT NULL, `total_minutes` INTEGER NOT NULL DEFAULT 0, `total_seconds` INTEGER NOT NULL DEFAULT 0, `last_call_at` TEXT, `status` TEXT, `updated_at` TEXT, PRIMARY KEY (`tenant_id`, `month`))',
   'CREATE TABLE IF NOT EXISTS `manual_payments` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `payment_id` TEXT, `amount` REAL NOT NULL, `currency` TEXT NOT NULL DEFAULT \'USD\', `method` TEXT, `reference` TEXT, `notes` TEXT, `recorded_by` TEXT, `created_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
   'CREATE TABLE IF NOT EXISTS `invoices` (`tenant_id` TEXT NOT NULL, `id` TEXT NOT NULL, `invoice_id` TEXT, `billing_month` TEXT, `minutes` INTEGER, `amount_due` REAL, `amount_paid` REAL DEFAULT 0, `status` TEXT, `due_at` TEXT, `created_at` TEXT, `updated_at` TEXT, PRIMARY KEY (`tenant_id`, `id`))',
-  'CREATE TABLE IF NOT EXISTS `zoho_oauth_tokens` (`tenant_id` TEXT NOT NULL PRIMARY KEY, `access_token` TEXT, `refresh_token` TEXT, `expires_at` INTEGER, `updated_at` TEXT)',
   'CREATE INDEX IF NOT EXISTS `idx_menu_tenant_sku` ON `menu_items` (`tenant_id`, `sku`)',
   'CREATE INDEX IF NOT EXISTS `idx_bookings_tenant_time` ON `bookings` (`tenant_id`, `booking_time`)',
   'CREATE INDEX IF NOT EXISTS `idx_calls_tenant_time` ON `calls` (`tenant_id`, `created_at`)',
@@ -827,7 +815,7 @@ async function findMenuItemsBySku(env, tenantId, identifiers) {
 // ===== BLOCK 5/10: Business hours, table booking and repeat caller logic =====
 function businessConfig(env) {
   return {
-    timeZone: clean(envValue(env, ['BUSINESS_TIME_ZONE', 'TIME_ZONE']) || TIME_ZONE_DEFAULT, 64),
+    timeZone: TIME_ZONE_DEFAULT,
     openHour: envNumber(env, ['OPEN_HOUR', 'OPENING_HOUR', 'BUSINESS_OPEN_HOUR'], OPEN_HOUR_DEFAULT, 0, 23),
     closeHour: envNumber(env, ['CLOSE_HOUR', 'CLOSING_HOUR', 'BUSINESS_CLOSE_HOUR'], CLOSE_HOUR_DEFAULT, 0, 23),
     cutoffMinutes: envNumber(env, ['BOOKING_CUTOFF_MINUTES', 'RESERVATION_CUTOFF_MINUTES'], CUTOFF_MINUTES_DEFAULT, 0, 180),
@@ -1652,8 +1640,7 @@ async function queueNotification(env, tenantId, options) {
 async function queueRoleNotification(env, tenantId, role, message, kind) {
   const phones = requirePhones(env, role);
   const sender = resolvePhones(env, 'business')[0] || '';
-  const configuredManagerChannel = norm(envValue(env, ENV_KEYS.managerChannel) || 'whatsapp');
-  const channel = role === 'manager' ? (configuredManagerChannel === 'sms' ? 'sms' : 'whatsapp') : (String(kind).includes('sms') ? 'sms' : 'dashboard');
+  const channel = role === 'manager' ? 'whatsapp' : (String(kind).includes('sms') ? 'sms' : 'dashboard');
   const results = [];
   for (const phone of phones) {
     results.push(await queueNotification(env, tenantId, {
@@ -1702,541 +1689,15 @@ async function dispatchOrderReceipt(env, tenantId, order, customerPhone) {
   return { status: 'queued_for_dashboard_and_provider', manager, customer, receipt_preview: receipt.slice(0, 300) };
 }
 
-// ===== BLOCK 7/10: Zoho OAuth and optional POS push =====
-async function ensureZohoTokenRow(env, tenantId) {
-  const columns = await getColumns(env, 'zoho_oauth_tokens');
-  const scopeColumn = findColumn(columns, TENANT_COLUMNS);
-  const refreshColumn = findColumn(columns, ['refresh_token']);
-  const updatedColumn = findColumn(columns, ['updated_at']);
-  if (!scopeColumn || !refreshColumn) {
-    throw new AppError('zoho_oauth_tokens schema is incomplete.', 'zoho_schema_incomplete', 500);
-  }
-  const envRefresh = envValue(env, ENV_KEYS.zohoRefreshToken);
-  if (envRefresh) {
-    const existing = await env.DB.prepare(
-      `SELECT 1 FROM ${q('zoho_oauth_tokens')} WHERE ${q(scopeColumn)} = ? LIMIT 1`
-    ).bind(tenantId).first();
-    if (existing) {
-      const set = [`${q(refreshColumn)} = ?`];
-      const params = [envRefresh];
-      if (updatedColumn) { set.push(`${q(updatedColumn)} = ?`); params.push(nowIso()); }
-      params.push(tenantId);
-      await env.DB.prepare(
-        `UPDATE ${q('zoho_oauth_tokens')} SET ${set.join(', ')} WHERE ${q(scopeColumn)} = ?`
-      ).bind(...params).run();
-    } else {
-      const data = { [scopeColumn]: tenantId, [refreshColumn]: envRefresh };
-      if (updatedColumn) data[updatedColumn] = nowIso();
-      const keys = Object.keys(data);
-      await env.DB.prepare(
-        `INSERT INTO ${q('zoho_oauth_tokens')} (${keys.map(key => q(key)).join(', ')}) VALUES (${keys.map(() => '?').join(', ')})`
-      ).bind(...keys.map(key => data[key])).run();
-    }
-  }
-  return { columns, scopeColumn, refreshColumn };
-}
-async function getZohoAccessToken(env, tenantId) {
-  await ensureSchema(env);
-  const { columns, scopeColumn, refreshColumn } = await ensureZohoTokenRow(env, tenantId);
-  const clientId = envValue(env, ENV_KEYS.zohoClientId);
-  const clientSecret = envValue(env, ENV_KEYS.zohoClientSecret);
-  const row = await env.DB.prepare(
-    `SELECT * FROM ${q('zoho_oauth_tokens')} WHERE ${q(scopeColumn)} = ? LIMIT 1`
-  ).bind(tenantId).first();
-  const refreshToken = row?.[refreshColumn] || envValue(env, ENV_KEYS.zohoRefreshToken);
-  if (!clientId || !clientSecret || !refreshToken) {
-    throw new AppError('Zoho POS is not fully configured.', 'zoho_not_configured', 503);
-  }
-  const now = Math.floor(Date.now() / 1000);
-  const expiresAt = Number(row?.expires_at || 0);
-  if (row?.access_token && expiresAt > now + 120) return row.access_token;
-
-  const tokenUrl = assertHttpsUrl(
-    envValue(env, ENV_KEYS.zohoTokenUrl) || ZOHO_TOKEN_URL_DEFAULT,
-    'zoho_token_url_invalid'
-  );
-  const response = await fetchWithTimeout(tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      client_id: clientId,
-      client_secret: clientSecret,
-      refresh_token: refreshToken
-    }).toString()
-  }, 8000);
-  let data = {};
-  try { data = await response.json(); } catch {}
-  if (!response.ok || !data.access_token) {
-    throw new AppError('Zoho token refresh failed: ' + clean(data.error || 'provider error', 120), 'zoho_token_refresh_failed', 502);
-  }
-  const newExpiry = now + (Number(data.expires_in) || 3600);
-  const set = [];
-  const params = [];
-  const accessColumn = findColumn(columns, ['access_token']);
-  const expiryColumn = findColumn(columns, ['expires_at']);
-  const updatedColumn = findColumn(columns, ['updated_at']);
-  if (accessColumn) { set.push(`${q(accessColumn)} = ?`); params.push(data.access_token); }
-  if (expiryColumn) { set.push(`${q(expiryColumn)} = ?`); params.push(newExpiry); }
-  if (updatedColumn) { set.push(`${q(updatedColumn)} = ?`); params.push(nowIso()); }
-  if (set.length) {
-    params.push(tenantId);
-    await env.DB.prepare(
-      `UPDATE ${q('zoho_oauth_tokens')} SET ${set.join(', ')} WHERE ${q(scopeColumn)} = ?`
-    ).bind(...params).run();
-  }
-  return data.access_token;
-}
-
-function parseZohoItemIdMap(env) {
-  const raw = envValue(env, ENV_KEYS.zohoItemIdMap);
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-  } catch {
-    throw new AppError('ZOHO_ITEM_ID_MAP must be valid JSON mapping menu SKUs to Zoho POS item IDs.', 'zoho_item_map_invalid', 503);
-  }
-}
-function zohoItemIdForSku(env, sku) {
-  const map = parseZohoItemIdMap(env);
-  const id = map[sku] ?? map[norm(sku)] ?? map[String(sku || '').toUpperCase()];
-  return id == null || String(id).trim() === '' ? '' : String(id).trim();
-}
-async function loadZohoItemIdMap(env, tenantId) {
-  const map = {};
-  const configured = parseZohoItemIdMap(env);
-  for (const [sku, id] of Object.entries(configured)) if (id != null && String(id).trim()) map[norm(sku)] = String(id).trim();
-  const columns = await getColumns(env, 'menu_items');
-  const scopeColumn = findColumn(columns, TENANT_COLUMNS);
-  const skuColumn = findColumn(columns, ['sku', 'id', 'menu_item_id']);
-  const itemIdColumn = findColumn(columns, ['pos_variant_id', 'zoho_item_id', 'pos_item_id']);
-  if (scopeColumn && skuColumn && itemIdColumn) {
-    const rows = await env.DB.prepare(`SELECT ${q(skuColumn)} AS sku, ${q(itemIdColumn)} AS item_id FROM ${q('menu_items')} WHERE ${q(scopeColumn)} = ? AND ${q(itemIdColumn)} IS NOT NULL AND ${q(itemIdColumn)} != ''`).bind(tenantId).all();
-    for (const row of rows.results || []) if (row.item_id) map[norm(row.sku)] = String(row.item_id).trim();
-  }
-  return map;
-}
-
-async function listZohoPosItems(env, tenantId) {
-  const organizationId = envValue(env, ENV_KEYS.zohoOrganization);
-  if (!organizationId) throw new AppError('ZOHO_ORGANIZATION_ID is required to list Zoho POS items.', 'zoho_organization_id_missing', 503);
-  const token = await getZohoAccessToken(env, tenantId);
-  const base = (envValue(env, ENV_KEYS.zohoApiBaseUrl) || 'https://api.zakya.com').replace(/\/+$/, '');
-  const items = [];
-  for (let page = 1; page <= 20; page++) {
-    const url = new URL(base + '/inventory/v1/items');
-    url.searchParams.set('organization_id', organizationId);
-    url.searchParams.set('page', String(page));
-    url.searchParams.set('per_page', '200');
-    const response = await fetchWithTimeout(url.toString(), {
-      method: 'GET',
-      headers: { Authorization: 'Zoho-oauthtoken ' + token }
-    }, 10000);
-    let data = {};
-    try { data = await response.json(); } catch {}
-    if (!response.ok || Number(data.code) !== 0 || !Array.isArray(data.items)) {
-      throw new AppError('Zoho POS item list failed: ' + clean(data.message || data.error || ('HTTP ' + response.status), 180),
-        'zoho_item_list_failed', 502, { provider_status: response.status, provider_code: data.code ?? null });
-    }
-    items.push(...data.items);
-    const more = Boolean(data.page_context?.has_more_page || data.page_context?.has_more_pages);
-    if (!more) break;
-    if (page === 20) throw new AppError('Zoho POS item list exceeds the safe 4,000-item mapping scan limit.', 'zoho_item_list_limit_exceeded', 502);
-  }
-  return items;
-}
-
-async function buildZohoMenuMappingReport(env, tenantId) {
-  await ensureSchema(env);
-  const columns = await getColumns(env, 'menu_items');
-  const scopeColumn = findColumn(columns, TENANT_COLUMNS);
-  const skuColumn = findColumn(columns, ['sku', 'id', 'menu_item_id']);
-  const nameColumn = findColumn(columns, ['name', 'item_name', 'title']);
-  const centsColumn = findColumn(columns, ['price_cents']);
-  const legacyPriceColumn = findColumn(columns, ['price', 'unit_price']);
-  const posColumn = findColumn(columns, ['pos_variant_id', 'zoho_item_id', 'pos_item_id']);
-  if (!scopeColumn || !skuColumn || !nameColumn || (!centsColumn && !legacyPriceColumn) || !posColumn) {
-    throw new AppError('D1 menu_items schema does not contain the required SKU, price and POS mapping columns.', 'menu_mapping_schema_incomplete', 500);
-  }
-  const priceExpression = centsColumn ? q(centsColumn) : 'CAST(ROUND(' + q(legacyPriceColumn) + ' * 100) AS INTEGER)';
-  const local = await env.DB.prepare(
-    'SELECT ' + q(skuColumn) + ' AS sku, ' + q(nameColumn) + ' AS name, ' +
-    priceExpression + ' AS price_cents, ' + q(posColumn) + ' AS pos_variant_id ' +
-    'FROM "menu_items" WHERE ' + q(scopeColumn) + ' = ? ORDER BY ' + q(skuColumn)
-  ).bind(tenantId).all();
-  const remoteItems = await listZohoPosItems(env, tenantId);
-  const remoteBySku = new Map();
-  for (const item of remoteItems) {
-    const sku = norm(item?.sku);
-    if (!sku) continue;
-    if (!remoteBySku.has(sku)) remoteBySku.set(sku, []);
-    remoteBySku.get(sku).push(item);
-  }
-  const rows = (local.results || []).map(row => {
-    const sku = clean(row.sku, 80);
-    const currentId = clean(row.pos_variant_id || '', 40);
-    const expectedCents = Math.round(Number(row.price_cents) || 0);
-    const candidates = remoteBySku.get(norm(sku)) || [];
-    if (!sku) return { sku: null, status: 'invalid_local_sku', mapped: false };
-    if (candidates.length === 0) return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      existing_pos_variant_id: currentId || null, status: 'zoho_sku_not_found', mapped: false
-    };
-    if (candidates.length > 1) return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      candidate_count: candidates.length, status: 'duplicate_zoho_sku', mapped: false
-    };
-    const item = candidates[0];
-    const id = String(item.item_id ?? '').trim();
-    const remoteCents = Math.round(Number(item.rate) * 100);
-    const active = norm(item.status) === 'active' && item.can_be_sold !== false;
-    if (!/^[0-9]{1,24}$/.test(id)) return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      status: 'invalid_zoho_item_id', mapped: false
-    };
-    if (!active) return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      zoho_item_id: id, zoho_status: clean(item.status || 'unknown', 40),
-      status: 'zoho_item_not_active_or_not_sellable', mapped: false
-    };
-    const priceMatches = Number.isFinite(remoteCents) && remoteCents === expectedCents;
-    if (currentId && currentId !== id) return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      existing_pos_variant_id: currentId, zoho_item_id: id,
-      zoho_rate_cents: Number.isFinite(remoteCents) ? remoteCents : null,
-      status: 'existing_mapping_conflict', mapped: false
-    };
-    return {
-      sku, name: clean(row.name, 180), price_cents: expectedCents,
-      zoho_item_id: id, zoho_name: clean(item.name, 180),
-      zoho_rate_cents: Number.isFinite(remoteCents) ? remoteCents : null,
-      price_matches: priceMatches,
-      price_override_required: !priceMatches,
-      status: currentId === id
-        ? (priceMatches ? 'already_mapped_exact_match' : 'already_mapped_price_override')
-        : (priceMatches ? 'exact_match_ready' : 'sku_match_price_override'),
-      mapped: true
-    };
-  });
-  return {
-    tenant_id: tenantId, local_menu_count: rows.length, zoho_items_scanned: remoteItems.length,
-    exact_matches: rows.filter(row => row.mapped && row.price_matches).length,
-    sku_mapped: rows.filter(row => row.mapped).length,
-    price_override_items: rows.filter(row => row.mapped && row.price_override_required).length,
-    needs_attention: rows.filter(row => !row.mapped).length, rows
-  };
-}
-
-async function applyZohoMenuMapping(env, tenantId, report) {
-  const columns = await getColumns(env, 'menu_items');
-  const scopeColumn = findColumn(columns, TENANT_COLUMNS);
-  const skuColumn = findColumn(columns, ['sku', 'id', 'menu_item_id']);
-  const posColumn = findColumn(columns, ['pos_variant_id', 'zoho_item_id', 'pos_item_id']);
-  const updates = [];
-  for (const row of report.rows) {
-    if (row.status !== 'exact_match_ready' || !row.zoho_item_id) continue;
-    updates.push(env.DB.prepare(
-      'UPDATE "menu_items" SET ' + q(posColumn) + ' = ? WHERE ' + q(scopeColumn) +
-      ' = ? AND LOWER(' + q(skuColumn) + ') = LOWER(?) AND (' + q(posColumn) + ' IS NULL OR ' + q(posColumn) + ' = ?)'
-    ).bind(row.zoho_item_id, tenantId, row.sku, ''));
-  }
-  const results = updates.length ? await env.DB.batch(updates) : [];
-  const applied = results.reduce((sum, result) => sum + Number(result.meta?.changes || 0), 0);
-  const refreshed = await buildZohoMenuMappingReport(env, tenantId);
-  return { ...refreshed, applied_now: applied };
-}
-
-function zohoSalesOrdersUrl(env) {
-  const configuredOrderUrl = envValue(env, ENV_KEYS.zohoPosUrl);
-  const apiBase = (envValue(env, ENV_KEYS.zohoApiBaseUrl) || 'https://api.zakya.com').replace(/\/+$/, '');
-  let rawUrl = configuredOrderUrl || (apiBase + '/inventory/v1/salesorders');
-  let url = new URL(assertHttpsUrl(rawUrl, 'zoho_pos_url_invalid'));
-  if (!url.pathname.replace(/\/+$/, '').endsWith('/inventory/v1/salesorders')) {
-    // A generic callback/webhook is not a native Zoho POS endpoint. Never send
-    // Zoho's OAuth token or sales-order payload to an unrelated URL.
-    if (url.pathname === '/' && /(^|\.)zakya\.com$/i.test(url.hostname)) {
-      url.pathname = '/inventory/v1/salesorders';
-    } else {
-      throw new AppError(
-        'ZOHO_POS_ORDER_URL must be the native Zoho POS /inventory/v1/salesorders endpoint. Otherwise set ZOHO_API_BASE_URL to https://api.zakya.com and remove the webhook URL.',
-        'zoho_pos_url_invalid', 503
-      );
-    }
-  }
-  const orgId = envValue(env, ENV_KEYS.zohoOrganization);
-  if (!orgId) throw new AppError('ZOHO_ORGANIZATION_ID is required for native Zoho POS orders.', 'zoho_organization_id_missing', 503);
-  if (!url.searchParams.has('organization_id')) url.searchParams.set('organization_id', orgId);
-  return url.toString();
-}
-function localDateForTimeZone(date, timeZone) {
-  const parts = zonedParts(date, timeZone);
-  return parts.year + '-' + String(parts.month).padStart(2, '0') + '-' + String(parts.day).padStart(2, '0');
-}
-
-async function getStoredZohoSalesOrderId(env, tenantId, orderId) {
-  const row = await env.DB.prepare(
-    'SELECT `pos_salesorder_id` FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
-  ).bind(tenantId, orderId, orderId).first();
-  return clean(row?.pos_salesorder_id || '', 60);
-}
-async function storeZohoSalesOrderId(env, tenantId, orderId, salesOrderId) {
-  const id = String(salesOrderId || '').trim();
-  if (!/^[0-9]{1,24}$/.test(id)) {
-    throw new AppError('Zoho returned an invalid sales order ID.', 'zoho_salesorder_id_invalid', 502);
-  }
-  await env.DB.prepare(
-    'UPDATE `orders` SET `pos_salesorder_id` = ?, `updated_at` = ? WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) AND (`pos_salesorder_id` IS NULL OR `pos_salesorder_id` = ?)'
-  ).bind(id, nowIso(), tenantId, orderId, orderId, id).run();
-  const saved = await getStoredZohoSalesOrderId(env, tenantId, orderId);
-  if (saved !== id) {
-    throw new AppError('Zoho sales order ID could not be safely attached to the original D1 bill.', 'zoho_salesorder_link_failed', 500);
-  }
-  return id;
-}
-async function voidZohoSalesOrder(env, tenantId, orderId, salesOrderId) {
-  const id = String(salesOrderId || '').trim();
-  if (!/^[0-9]{1,24}$/.test(id)) return { voided: false, skipped: true, reason: 'no_saved_zoho_sales_order_id' };
-  const token = await getZohoAccessToken(env, tenantId);
-  const url = new URL(zohoSalesOrdersUrl(env));
-  url.pathname = url.pathname.replace(/\/+$/, '') + '/' + encodeURIComponent(id) + '/status/void';
-  const response = await fetchWithTimeout(url.toString(), { method: 'POST', headers: { Authorization: 'Zoho-oauthtoken ' + token } }, 10000);
-  let data = {}; try { data = await response.json(); } catch {}
-  const ok = response.ok && Number(data.code) === 0;
-  await recordIntegrationStatus(env, tenantId, 'zoho_pos', ok ? 'sales_order_voided' : 'sales_order_void_failed', {
-    order_id: orderId, salesorder_id: id, provider_status: response.status,
-    provider_code: data.code ?? null, provider_message: clean(data.message || data.error || '', 160)
-  });
-  if (!ok) throw new AppError('Zoho POS could not void the cancelled order: ' + clean(data.message || data.error || ('HTTP ' + response.status), 160),
-    'zoho_order_void_failed', 502, { provider_status: response.status, provider_code: data.code ?? null });
-  return { voided: true, salesorder_id: id };
-}
-
-async function pushOrderToZoho(env, tenantId, order) {
-  const orgId = envValue(env, ENV_KEYS.zohoOrganization);
-  const customerId = envValue(env, ENV_KEYS.zohoCustomer);
-  const hasZohoCredentials = Boolean(envValue(env, ENV_KEYS.zohoClientId) && envValue(env, ENV_KEYS.zohoClientSecret) && envValue(env, ENV_KEYS.zohoRefreshToken));
-  if (!hasZohoCredentials || !orgId || !customerId) {
-    const missing = [
-      !envValue(env, ENV_KEYS.zohoClientId) ? 'ZOHO_CLIENT_ID' : '',
-      !envValue(env, ENV_KEYS.zohoClientSecret) ? 'ZOHO_CLIENT_SECRET' : '',
-      !envValue(env, ENV_KEYS.zohoRefreshToken) ? 'ZOHO_REFRESH_TOKEN' : '',
-      !orgId ? 'ZOHO_ORGANIZATION_ID' : '',
-      !customerId ? 'ZOHO_CUSTOMER_ID' : ''
-    ].filter(Boolean);
-    await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'configuration_error', { order_id: order.order_id, missing });
-    return { pushed: false, reason: 'zoho_pos_configuration_incomplete', missing };
-  }
-  let itemIdMap = await loadZohoItemIdMap(env, tenantId);
-  let itemIdFor = sku => itemIdMap[norm(sku)] || itemIdMap[String(sku || '').toUpperCase()] || '';
-  let missingSkus = order.items.filter(item => !itemIdFor(item.sku)).map(item => item.sku);
-  if (missingSkus.length) {
-    try {
-      const mappingReport = await buildZohoMenuMappingReport(env, tenantId);
-      await applyZohoMenuMapping(env, tenantId, mappingReport);
-      itemIdMap = await loadZohoItemIdMap(env, tenantId);
-      itemIdFor = sku => itemIdMap[norm(sku)] || itemIdMap[String(sku || '').toUpperCase()] || '';
-      missingSkus = order.items.filter(item => !itemIdFor(item.sku)).map(item => item.sku);
-      await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'automatic_sku_mapping_attempted', {
-        order_id: order.order_id, exact_matches: mappingReport.exact_matches,
-        sku_mapped: mappingReport.sku_mapped,
-        price_override_skus: mappingReport.rows.filter(row => row.price_override_required).map(row => row.sku),
-        needs_attention: mappingReport.needs_attention, remaining_missing_skus: missingSkus
-      });
-    } catch (err) {
-      await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'automatic_sku_mapping_failed', {
-        order_id: order.order_id, code: clean(err?.code || 'zoho_item_mapping_failed', 80),
-        message: clean(publicError(err).error, 180)
-      });
-    }
-  }
-  if (missingSkus.length) {
-    await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'configuration_error', { order_id: order.order_id, missing_item_skus: missingSkus });
-    return { pushed: false, reason: 'zoho_item_id_mapping_missing_or_price_mismatch', missing_item_skus: missingSkus };
-  }
-  const customerIdNumber = Number(customerId);
-  const lineItems = order.items.map((item, index) => ({
-    item_id: Number(itemIdFor(item.sku)), name: item.name,
-    rate: roundMoney(item.unit_price ?? item.unitPrice), quantity: item.quantity,
-    unit: 'qty', item_order: index
-  }));
-  if (!Number.isSafeInteger(customerIdNumber) || customerIdNumber <= 0 ||
-      lineItems.some(item => !Number.isSafeInteger(item.item_id) || item.item_id <= 0 || !Number.isFinite(item.rate) || item.rate < 0 || item.quantity < 1)) {
-    throw new AppError('Zoho customer, item ID or price values are invalid.', 'zoho_payload_values_invalid', 503);
-  }
-  const token = await getZohoAccessToken(env, tenantId);
-  const url = zohoSalesOrdersUrl(env);
-  let salesOrderId = await getStoredZohoSalesOrderId(env, tenantId, order.order_id);
-  let createdNow = false;
-  const statusBefore = await env.DB.prepare('SELECT "status" FROM "orders" WHERE "tenant_id" = ? AND ("order_id" = ? OR "id" = ?) LIMIT 1')
-    .bind(tenantId, order.order_id, order.order_id).first();
-  if (['cancelled', 'canceled'].includes(norm(statusBefore?.status))) {
-    if (salesOrderId) await voidZohoSalesOrder(env, tenantId, order.order_id, salesOrderId);
-    return { pushed: false, cancelled: true, reason: 'order_cancelled_before_zoho_sync' };
-  }
-  const payload = {
-    customer_id: customerIdNumber, salesorder_number: order.order_id,
-    date: localDateForTimeZone(new Date(order.createdAt || Date.now()), TIME_ZONE_DEFAULT),
-    reference_number: order.order_id, is_inclusive_tax: false,
-    notes: [
-      'Created by ' + WORKER_NAME, 'Tenant: ' + tenantId,
-      'Customer bill reference: ' + order.order_id, 'Order type: ' + order.order_type,
-      order.notes ? 'Customer notes: ' + clean(order.notes, 800) : '',
-      order.delivery_address ? 'Delivery address: ' + clean(order.delivery_address, 300) : '',
-      order.related_order_id ? 'Combined delivery with original order: ' + clean(order.related_order_id, 100) : '',
-      order.scheduled_delivery_at ? 'Scheduled delivery: ' + clean(order.scheduled_delivery_at, 80) : ''
-    ].filter(Boolean).join('\n'),
-    line_items: lineItems
-  };
-  if (!salesOrderId) {
-    const createUrl = new URL(url);
-    createUrl.searchParams.set('ignore_auto_number_generation', 'true');
-    const response = await fetchWithTimeout(createUrl.toString(), {
-      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Zoho-oauthtoken ' + token },
-      body: JSON.stringify(payload)
-    }, 10000);
-    let data = {}; try { data = await response.json(); } catch {}
-    const remote = data.sales_order || data.salesorder || null;
-    const returnedId = remote?.salesorder_id || data.salesorder_id || null;
-    if (!response.ok || Number(data.code) !== 0 || !returnedId) {
-      await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'sales_order_create_failed', {
-        order_id: order.order_id, provider_status: response.status, provider_code: data.code ?? null,
-        provider_message: clean(data.message || data.error || ('HTTP ' + response.status), 200)
-      });
-      throw new AppError('Zoho POS sales order creation failed: ' + clean(data.message || data.error || ('HTTP ' + response.status), 160),
-        'zoho_order_create_failed', 502, { provider_status: response.status, provider_code: data.code ?? null });
-    }
-    salesOrderId = await storeZohoSalesOrderId(env, tenantId, order.order_id, returnedId);
-    createdNow = true;
-    await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'sales_order_created_pending_confirmation', { order_id: order.order_id, salesorder_id: salesOrderId });
-  } else {
-    const updateUrl = new URL(url);
-    updateUrl.pathname = updateUrl.pathname.replace(/\/+$/, '') + '/' + encodeURIComponent(salesOrderId);
-    const response = await fetchWithTimeout(updateUrl.toString(), {
-      method: 'PUT', headers: { 'Content-Type': 'application/json', Authorization: 'Zoho-oauthtoken ' + token },
-      body: JSON.stringify(payload)
-    }, 10000);
-    let data = {}; try { data = await response.json(); } catch {}
-    if (!response.ok || Number(data.code) !== 0) {
-      await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'sales_order_update_failed', {
-        order_id: order.order_id, salesorder_id: salesOrderId, provider_status: response.status,
-        provider_code: data.code ?? null, provider_message: clean(data.message || data.error || ('HTTP ' + response.status), 200)
-      });
-      throw new AppError('Zoho POS could not update the existing sales order: ' + clean(data.message || data.error || ('HTTP ' + response.status), 160),
-        'zoho_order_update_failed', 502, { provider_status: response.status, provider_code: data.code ?? null });
-    }
-    await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'sales_order_updated', { order_id: order.order_id, salesorder_id: salesOrderId });
-  }
-  const statusAfter = await env.DB.prepare('SELECT "status" FROM "orders" WHERE "tenant_id" = ? AND ("order_id" = ? OR "id" = ?) LIMIT 1')
-    .bind(tenantId, order.order_id, order.order_id).first();
-  if (['cancelled', 'canceled'].includes(norm(statusAfter?.status))) {
-    await voidZohoSalesOrder(env, tenantId, order.order_id, salesOrderId);
-    return { pushed: false, cancelled: true, reason: 'order_cancelled_during_zoho_sync' };
-  }
-  const confirmUrl = new URL(url);
-  const path = confirmUrl.pathname.replace(/\/+$/, '');
-  if (!path.endsWith('/inventory/v1/salesorders')) throw new AppError('Configured Zoho URL is not the native sales orders endpoint.', 'zoho_pos_url_invalid', 503);
-  confirmUrl.pathname = path + '/' + encodeURIComponent(salesOrderId) + '/status/confirmed';
-  const confirmResponse = await fetchWithTimeout(confirmUrl.toString(), {
-    method: 'POST', headers: { Authorization: 'Zoho-oauthtoken ' + token }
-  }, 10000);
-  let confirmData = {}; try { confirmData = await confirmResponse.json(); } catch {}
-  if (!confirmResponse.ok || Number(confirmData.code) !== 0) {
-    await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'sales_order_confirmation_failed', {
-      order_id: order.order_id, salesorder_id: salesOrderId, provider_status: confirmResponse.status,
-      provider_code: confirmData.code ?? null, provider_message: clean(confirmData.message || confirmData.error || ('HTTP ' + confirmResponse.status), 200)
-    });
-    throw new AppError('Zoho POS sales order could not be marked Confirmed: ' + clean(confirmData.message || confirmData.error || ('HTTP ' + confirmResponse.status), 160),
-      'zoho_order_confirmation_failed', 502, { provider_status: confirmResponse.status, provider_code: confirmData.code ?? null });
-  }
-  const finalStatus = await env.DB.prepare(
-    'SELECT `status` FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
-  ).bind(tenantId, order.order_id, order.order_id).first();
-  if (['cancelled', 'canceled'].includes(norm(finalStatus?.status))) {
-    await voidZohoSalesOrder(env, tenantId, order.order_id, salesOrderId);
-    return { pushed: false, cancelled: true, reason: 'order_cancelled_during_zoho_confirmation' };
-  }
-  const confirmedAt = nowIso();
-  await env.DB.prepare(
-    "UPDATE \"orders\" SET \"pos_confirmed_at\" = ?, \"updated_at\" = ? WHERE \"tenant_id\" = ? AND (\"order_id\" = ? OR \"id\" = ?) AND \"pos_salesorder_id\" = ? AND LOWER(COALESCE(\"status\", '')) NOT IN ('cancelled', 'canceled')"
-  ).bind(confirmedAt, confirmedAt, tenantId, order.order_id, order.order_id, salesOrderId).run();
-  await recordIntegrationStatus(env, tenantId, 'zoho_pos', 'confirmed', { order_id: order.order_id, salesorder_id: salesOrderId, created_now: createdNow });
-  return { pushed: true, salesorder_id: salesOrderId, created_now: createdNow, confirmed: true };
-}
-
-
+// ===== BLOCK 7/10: D1-only order persistence and confirmation =====
 async function loadOrderForWorkflow(env, tenantId, orderId) {
   await ensureSchema(env);
   const order = await env.DB.prepare(
     'SELECT * FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
   ).bind(tenantId, orderId, orderId).first();
   if (!order) throw new AppError('Order not found for workflow.', 'order_not_found', 404);
-  const itemRows = await env.DB.prepare(
-    'SELECT * FROM `order_items` WHERE `tenant_id` = ? AND `order_id` = ? ORDER BY `created_at`'
-  ).bind(tenantId, orderId).all();
-  const items = (itemRows.results || []).map(row => ({
-    sku: row.sku, name: row.name, category: row.category,
-    unit_price: Number(row.unit_price || 0), quantity: Number(row.quantity || 1),
-    line_total: Number(row.line_total || 0)
-  }));
-  return {
-    order_id: orderId, customer_name: order.customer_name || '',
-    customerPhone: order.customer_phone || '', callerRef: order.caller_hash || '',
-    order_type: order.order_type || 'pickup', delivery_address: order.delivery_address || '', currency: order.currency || CURRENCY,
-    total: Number(order.total || 0), items, notes: order.notes || '',
-    related_order_id: order.related_order_id || null, delivery_batch_id: order.delivery_batch_id || null,
-    scheduled_delivery_at: order.scheduled_delivery_at || null,
-    status: order.status || 'pending_pos_sync', createdAt: order.created_at || nowIso()
-  };
+  return order;
 }
-async function claimOrderPosLock(env, tenantId, orderId, owner, leaseSeconds = 360) {
-  await ensureSchema(env);
-  const now = nowIso();
-  const expires = new Date(Date.now() + Math.max(60, leaseSeconds) * 1000).toISOString();
-  const result = await env.DB.prepare(
-    "UPDATE `orders` SET `pos_sync_lock_owner` = ?, `pos_sync_lock_expires_at` = ?, `updated_at` = ? " +
-    "WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) " +
-    "AND LOWER(COALESCE(`status`, '')) NOT IN ('cancelled', 'canceled') " +
-    "AND (`pos_sync_lock_owner` IS NULL OR `pos_sync_lock_owner` = '' OR `pos_sync_lock_expires_at` IS NULL OR datetime(`pos_sync_lock_expires_at`) <= datetime(?) OR `pos_sync_lock_owner` = ?)"
-  ).bind(owner, expires, now, tenantId, orderId, orderId, now, owner).run();
-  return Number(result.meta?.changes || 0) === 1;
-}
-async function releaseOrderPosLock(env, tenantId, orderId, owner) {
-  await ensureSchema(env);
-  await env.DB.prepare(
-    "UPDATE `orders` SET `pos_sync_lock_owner` = NULL, `pos_sync_lock_expires_at` = NULL, `updated_at` = ? " +
-    "WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) AND `pos_sync_lock_owner` = ?"
-  ).bind(nowIso(), tenantId, orderId, orderId, owner).run();
-}
-
-async function notifyCustomerPosIssue(env, tenantId, order, reason) {
-  const phone = normalizePhone(order?.customerPhone || order?.customer_phone || '');
-  if (!phone) return { queued: false, reason: 'customer_phone_unavailable' };
-  const reference = clean(order?.order_id || order?.id || '', 100);
-  const message = 'Alex Pizza order update. Your order ' + reference +
-    ' is confirmed and saved. Our POS system is taking longer than expected to synchronize it. ' +
-    'Your order is not cancelled. No action is needed from you; Alex Pizza will contact you if anything changes.';
-  try {
-    const result = await queueNotification(env, tenantId, {
-      to: phone,
-      from: resolvePhones(env, 'business')[0] || '',
-      message,
-      kind: 'customer_pos_sync_update',
-      channel: 'sms',
-      metadata: { order_id: reference, pos_sync_issue: clean(reason || 'zoho_pos_sync_pending', 120) }
-    });
-    await audit(env, tenantId, 'customer_pos_sync_update_queued', {
-      order_id: reference, notification_id: result.id || null, delivered: Boolean(result.delivered)
-    });
-    return { queued: true, ...result };
-  } catch (err) {
-    await recordIntegrationStatus(env, tenantId, 'customer_pos_notification', 'error', {
-      order_id: reference, code: clean(err?.code || 'customer_notification_failed', 80)
-    });
-    return { queued: false, reason: clean(err?.code || 'customer_notification_failed', 100) };
-  }
-}
-
 async function updateOrderStatus(env, tenantId, orderId, status) {
   const result = await env.DB.prepare(
     "UPDATE `orders` SET `status` = ?, `updated_at` = ? WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) AND LOWER(COALESCE(`status`, '')) NOT IN ('cancelled', 'canceled')"
@@ -2247,112 +1708,22 @@ export class OrderProcessingWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
     const tenantId = validateTenant(event?.payload?.tenant_id);
     const orderId = clean(event?.payload?.order_id, 100);
-    const owner = clean(event?.payload?.workflow_owner || event?.instanceId || ('legacy-order-' + orderId), 120);
-    await ensureTenantRecord(this.env, tenantId);
     if (!orderId) throw new AppError('Workflow order_id is required.', 'order_id_required', 400);
-
-    let acquired = false;
-    for (let attempt = 1; attempt <= 60; attempt++) {
-      acquired = await step.do('claim-pos-lock-' + attempt, async () =>
-        await claimOrderPosLock(this.env, tenantId, orderId, owner, 360)
-      );
-      if (acquired) break;
-      const current = await step.do('check-pos-lock-order-' + attempt, async () => {
-        const row = await this.env.DB.prepare(
-          'SELECT `status` FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
-        ).bind(tenantId, orderId, orderId).first();
-        return { found: Boolean(row), status: norm(row?.status || '') };
-      });
-      if (!current.found) throw new AppError('Order disappeared before POS sync.', 'order_not_found', 404);
-      if (['cancelled', 'canceled'].includes(current.status)) {
-        return { ok: true, order_id: orderId, status: 'cancelled_before_pos_sync', skipped: true };
-      }
-      await step.sleep('wait-for-pos-lock-' + attempt, '5 seconds');
+    await ensureTenantRecord(this.env, tenantId);
+    const order = await step.do('load-d1-order-' + orderId, async () =>
+      await loadOrderForWorkflow(this.env, tenantId, orderId)
+    );
+    if (['cancelled', 'canceled'].includes(norm(order.status || ''))) {
+      return { ok: true, order_id: orderId, status: 'cancelled', skipped: true };
     }
-    if (!acquired) {
-      await recordIntegrationStatus(this.env, tenantId, 'zoho_pos', 'pos_sync_lock_timeout', { order_id: orderId });
-      try {
-        await queueRoleNotification(this.env, tenantId, 'manager',
-          'Automatic Zoho synchronization is waiting on another update for order ' + orderId + '. The customer-confirmed order remains saved; please monitor the POS sync event.',
-          'zoho_pos_sync_lock_timeout');
-      } catch {}
-      throw new AppError('The order POS update lock could not be acquired within five minutes.', 'pos_sync_lock_timeout', 503);
-    }
-
-    try {
-      // Read the order only after acquiring the lock. A queued edit/addition therefore
-      // always sends the newest D1 bill contents to the same Zoho Sales Order.
-      const order = await step.do('load-order-under-pos-lock', async () =>
-        await loadOrderForWorkflow(this.env, tenantId, orderId)
-      );
-      if (['cancelled', 'canceled'].includes(norm(order.status))) {
-        return { ok: true, order_id: orderId, status: 'cancelled_before_pos_sync', skipped: true };
-      }
-
-      let result;
-      try {
-        result = await step.do('push-zoho-under-pos-lock', {
-          retries: { limit: 3, delay: '10 seconds', backoff: 'exponential' },
-          timeout: '2 minutes'
-        }, async () => await pushOrderToZoho(this.env, tenantId, order));
-      } catch (err) {
-        await step.do('mark-pos-failed-under-pos-lock', async () => {
-          await updateOrderStatus(this.env, tenantId, orderId, 'pos_sync_failed');
-          await recordIntegrationStatus(this.env, tenantId, 'zoho_pos', 'error', {
-            order_id: orderId, code: clean(err?.code || 'zoho_push_failed', 80)
-          });
-          try {
-            await queueRoleNotification(this.env, tenantId, 'manager',
-              'Zoho POS sync failed after automatic retries for order ' + orderId + '. The customer-confirmed D1 order and receipt remain saved; manual POS reconciliation is required.',
-              'zoho_pos_sync_error');
-          } catch {}
-          await notifyCustomerPosIssue(this.env, tenantId, order, 'zoho_pos_sync_failed');
-          return { status: 'pos_sync_failed' };
-        });
-        return { ok: false, order_id: orderId, status: 'pos_sync_failed' };
-      }
-
-      if (result?.cancelled) {
-        return { ok: true, order_id: orderId, status: 'cancelled', zoho: result };
-      }
-      if (result?.pushed) {
-        await step.do('mark-pos-confirmed-under-pos-lock', async () => {
-          const changed = await updateOrderStatus(this.env, tenantId, orderId, 'pos_confirmed');
-          const latest = await this.env.DB.prepare(
-            'SELECT `status` FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
-          ).bind(tenantId, orderId, orderId).first();
-          if (!changed || ['cancelled', 'canceled'].includes(norm(latest?.status))) {
-            if (result.salesorder_id) await voidZohoSalesOrder(this.env, tenantId, orderId, result.salesorder_id);
-            return { status: 'cancelled', cancelled_during_pos_confirmation: true };
-          }
-          await audit(this.env, tenantId, 'order_pos_confirmed', {
-            order_id: orderId, salesorder_id: result.salesorder_id || null
-          });
-          return { status: 'pos_confirmed' };
-        });
-        return {
-          ok: true, order_id: orderId, status: 'pos_confirmed', zoho: result,
-          receipt_dispatched_at_order_acceptance: true
-        };
-      }
-      await step.do('mark-pos-pending-under-pos-lock', async () => {
-        await updateOrderStatus(this.env, tenantId, orderId, 'pending_pos_configuration');
-        const reason = clean(result?.reason || 'not_configured', 120);
-        try {
-          await queueRoleNotification(this.env, tenantId, 'manager',
-            'Order ' + orderId + ' is saved but not confirmed in Zoho POS. Reason: ' + reason,
-            'zoho_pos_sync_error');
-        } catch {}
-        await notifyCustomerPosIssue(this.env, tenantId, order, reason);
-        return { status: 'pending_pos_configuration' };
+    await step.do('confirm-d1-order-' + orderId, async () => {
+      await updateOrderStatus(this.env, tenantId, orderId, 'confirmed');
+      await audit(this.env, tenantId, 'order_confirmed_in_d1', {
+        order_id: orderId, source: 'order_processing_workflow'
       });
-      return { ok: false, order_id: orderId, status: 'pending_pos_configuration', zoho: result };
-    } finally {
-      await step.do('release-pos-lock', async () => {
-        await releaseOrderPosLock(this.env, tenantId, orderId, owner);
-        return { released: true };
-      });
-    }
+      return { status: 'confirmed' };
+    });
+    return { ok: true, order_id: orderId, status: 'confirmed', system_of_record: 'D1' };
   }
 }
 
@@ -2525,7 +1896,7 @@ async function submitOrder(env, tenantId, args, ctx) {
   const callerRef = await callerFingerprint(env, customerPhone);
   const repeat = await detectRepeatCaller(env, tenantId, customerPhone, args.call_purpose || 'New order submission', clean(args.__call_id || '', 120));
   const order = await createOrderRecord(env, tenantId, args, pricedItems, callerRef, customerPhone);
-  await updateOrderStatus(env, tenantId, order.order_id, 'pending_pos_sync');
+  await updateOrderStatus(env, tenantId, order.order_id, 'confirmed');
   let receiptDispatch = { status: 'not_dispatched', reason: 'receipt_dispatch_not_attempted' };
   try {
     receiptDispatch = await dispatchOrderReceipt(env, tenantId, order, customerPhone);
@@ -2545,22 +1916,6 @@ async function submitOrder(env, tenantId, args, ctx) {
         'order_receipt_dispatch_error');
     } catch {}
   }
-  let workflowQueued = true;
-  try {
-    const workflowId = 'order-' + order.order_id.toLowerCase();
-    await env.ORDER_WORKFLOW.create({
-      id: workflowId,
-      params: { tenant_id: tenantId, order_id: order.order_id, workflow_owner: workflowId }
-    });
-  } catch (err) {
-    workflowQueued = false;
-    await updateOrderStatus(env, tenantId, order.order_id, 'workflow_start_failed');
-    await recordIntegrationStatus(env, tenantId, 'order_workflow', 'error', {
-      order_id: order.order_id, code: clean(err?.code || 'workflow_start_failed', 80)
-    });
-    try { await queueRoleNotification(env, tenantId, 'manager', 'Order ' + order.order_id + ' was saved but its POS workflow could not start. Manual review required.', 'order_workflow_error'); } catch {}
-    await notifyCustomerPosIssue(env, tenantId, order, 'order_workflow_start_failed');
-  }
   await audit(env, tenantId, 'order_submitted', {
     order_id: order.order_id,
     total: order.total,
@@ -2571,15 +1926,15 @@ async function submitOrder(env, tenantId, args, ctx) {
   return {
     ok: true,
     order_id: order.order_id,
-    status: workflowQueued ? 'pending_pos_sync' : 'workflow_start_failed',
+    status: 'confirmed',
     total: order.total,
     currency: order.currency,
     item_count: order.items.length,
     repeat_caller_alert: repeat.flagged,
     caller_ref: callerRef,
     receipt: receiptDispatch,
-    customer_order_confirmation: 'saved_independently_of_pos_status',
-    zoho_pos: workflowQueued ? 'workflow_queued_pending_confirmation' : 'manual_review_required',
+    customer_order_confirmation: 'saved_and_confirmed_in_d1',
+    system_of_record: 'D1',
     ...(relatedOrder ? { related_order_id: relatedOrder.order_id || relatedOrder.id, delivery_batch_id: args.__delivery_batch_id, scheduled_delivery_at: args.__scheduled_delivery_at || null, combined_delivery: true } : {})
   };
 }
@@ -2613,38 +1968,10 @@ async function getOrderStatus(env, tenantId, args) {
   };
 }
 async function enqueueOrderPosSync(env, tenantId, orderId, changeKind) {
-  if (!env.ORDER_WORKFLOW || typeof env.ORDER_WORKFLOW.create !== 'function') {
-    await recordIntegrationStatus(env, tenantId, 'order_workflow', 'binding_missing_after_order_change', {
-      order_id: orderId, change_kind: changeKind
-    });
-    try {
-      await queueRoleNotification(env, tenantId, 'manager',
-        'Order ' + orderId + ' was changed in D1, but automatic Zoho POS sync could not start. Check the original POS bill.',
-        'order_pos_sync_required');
-    } catch {}
-    return { queued: false, status: 'workflow_binding_missing' };
-  }
-  const workflowId = 'order-change-' + clean(orderId, 40).toLowerCase() + '-' + makeId(6).toLowerCase();
-  try {
-    await env.ORDER_WORKFLOW.create({
-      id: workflowId,
-      params: { tenant_id: tenantId, order_id: orderId, workflow_owner: workflowId }
-    });
-    await audit(env, tenantId, 'order_pos_update_workflow_started', {
-      order_id: orderId, workflow_id: workflowId, change_kind: changeKind
-    });
-    return { queued: true, workflow_id: workflowId, status: 'pending_pos_update' };
-  } catch (err) {
-    await recordIntegrationStatus(env, tenantId, 'order_workflow', 'start_failed_after_order_change', {
-      order_id: orderId, change_kind: changeKind, code: clean(err?.code || 'workflow_start_failed', 80)
-    });
-    try {
-      await queueRoleNotification(env, tenantId, 'manager',
-        'Order ' + orderId + ' was changed in D1, but Zoho POS update workflow could not start. Manually reconcile the POS bill.',
-        'order_pos_sync_error');
-    } catch {}
-    return { queued: false, status: 'workflow_start_failed' };
-  }
+  await audit(env, tenantId, 'order_change_saved_in_d1', {
+    order_id: orderId, change_kind: changeKind, system_of_record: 'D1'
+  });
+  return { queued: false, status: 'saved_in_d1', system_of_record: 'D1' };
 }
 
 async function requestOrderChange(env, tenantId, args) {
@@ -2771,7 +2098,7 @@ async function requestOrderChange(env, tenantId, args) {
     return { ok: true, additions_applied: true, updated_receipt: updatedReceipt, pos_sync: posSync, original_order_unchanged: false,
       order_id: orderId, total: newTotal, currency: CURRENCY, item_count: combinedItems.length,
       status: 'additions_applied_to_original_bill',
-      message_for_assistant: 'The additional items were added to the original bill. Cancellation is not allowed after the first 5 minutes. Do not claim the Zoho POS or kitchen ticket was automatically amended; the manager has been notified.' };
+      message_for_assistant: 'The additional items were added to the original bill. Cancellation is not allowed after the first 5 minutes. The updated bill is saved in D1; the manager has been notified.' };
   }
 
   // First five minutes: a complete replacement is permitted after explicit confirmation.
@@ -2831,7 +2158,7 @@ async function requestOrderChange(env, tenantId, args) {
   const posSync = await enqueueOrderPosSync(env, tenantId, orderId, 'full_edit_0_to_5_minutes');
   return { ok: true, change_applied: true, updated_receipt: updatedReceipt, pos_sync: posSync, order_id: orderId,
     total, currency: CURRENCY, item_count: priced.length, status: 'updated_within_policy',
-    message_for_assistant: 'The complete revised order was saved atomically within the first 5 minutes. The manager and customer receipt dispatch were initiated. Do not claim the POS or kitchen copy was changed automatically.' };
+    message_for_assistant: 'The complete revised order was saved atomically within the first 5 minutes. The manager and customer receipt dispatch were initiated. The updated bill is saved in D1 and the manager has been notified.' };
 }
 
 function getBusinessInfo(env) {
@@ -2960,24 +2287,14 @@ async function requestOrderCancellation(env, tenantId, args) {
     ]);
     try {
       await queueRoleNotification(env, tenantId, 'manager',
-        'ORDER CANCELLED within the first 5 minutes: ' + orderId + '. Check Zoho/kitchen if already received.',
+        'ORDER CANCELLED within the first 5 minutes: ' + orderId + '. Stop kitchen preparation if it has already started.',
         'order_cancelled');
     } catch {}
-    let posVoid = { voided: false, skipped: true, reason: 'zoho_sales_order_not_created_yet' };
-    try {
-      const existingZohoId = await getStoredZohoSalesOrderId(env, tenantId, orderId);
-      if (existingZohoId) posVoid = await voidZohoSalesOrder(env, tenantId, orderId, existingZohoId);
-    } catch (err) {
-      posVoid = { voided: false, error: clean(publicError(err).error, 160) };
-      try {
-        await queueRoleNotification(env, tenantId, 'manager',
-          'Cancellation was saved in D1, but Zoho could not void the related sales order. Order: ' + orderId,
-          'zoho_order_void_error');
-      } catch {}
-    }
-    await audit(env, tenantId, 'order_cancelled_within_five_minutes', { order_id: orderId, zoho_voided: Boolean(posVoid.voided) });
+    await audit(env, tenantId, 'order_cancelled_within_five_minutes', {
+      order_id: orderId, saved_in_d1: true
+    });
     return {
-      ok: true, cancelled: true, order_reference: orderId, status: 'cancelled_within_policy', zoho_pos: posVoid,
+      ok: true, cancelled: true, order_reference: orderId, status: 'cancelled_within_policy', system_of_record: 'D1',
       message_for_assistant: 'The order was cancelled within the first 5 minutes. The manager was alerted to stop kitchen/POS processing if already started.'
     };
   }
@@ -3413,7 +2730,7 @@ const TOOL_CATALOG = [
   { name: 'book_table', description: 'Create a table reservation after checking availability and calendar synchronization. On inbound calls use the verified caller ID automatically; do not ask the customer to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly.', parameters: { type: 'object', properties: { party_size: { type: 'integer', minimum: 1, maximum: 40 }, booking_time: { type: 'string' }, customer_name: { type: 'string' }, customer_phone: { type: 'string' }, duration_minutes: { type: 'integer' } }, required: ['customer_name', 'booking_time', 'party_size'], additionalProperties: false } },
   { name: 'check_table_availability', description: 'Check reservation availability in America/New_York business time.', parameters: { type: 'object', properties: { party_size: { type: 'integer', minimum: 1, maximum: 40, description: 'Number of guests; restaurant capacity is 40 seats across 10 four-seat tables.' }, booking_time: { type: 'string', description: 'ISO 8601 date/time including timezone offset' }, duration_minutes: { type: 'integer', minimum: 30, maximum: 240 } }, required: ['booking_time', 'party_size'], additionalProperties: false } },
   { name: 'request_order_cancel', description: 'Cancel only within the first 5 minutes after verifying the order reference against the verified inbound caller ID automatically; do not ask the caller to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly. After 5 minutes cancellation is never allowed; do not create a replacement order from a cancellation request.', parameters: { type: 'object', properties: { reason: { type: 'string' }, customer_phone: { type: 'string' }, order_reference: { type: 'string' } }, required: ['order_reference', 'reason'], additionalProperties: false } },
-  { name: 'submit_order', description: 'Submit a customer-confirmed pickup or delivery order. On inbound calls use the verified Vapi caller ID automatically; do not ask the customer to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly. Collect the promised time when supplied and pass scheduled_delivery_at as ISO 8601 with New York timezone. For linked follow-up bills, preserve the original scheduled time. POS confirmation is asynchronous.', parameters: { type: 'object', properties: { items: { type: 'array', minItems: 1, items: { type: 'object', required: ['sku', 'quantity'], properties: { sku: { type: 'string' }, quantity: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } }, notes: { type: 'string' }, order_type: { type: 'string', enum: ['pickup', 'delivery'] }, customer_name: { type: 'string' }, customer_phone: { type: 'string' }, delivery_address: { type: 'string' }, scheduled_delivery_at: { type: 'string', description: 'Customer-confirmed pickup or delivery time in ISO 8601 with America/New_York offset. Preserve this for linked follow-up orders.' }, customer_confirmed: { type: 'boolean' }, related_order_reference: { type: 'string' }, deliver_with_original: { type: 'boolean' } }, required: ['customer_name', 'order_type', 'items', 'customer_confirmed'], additionalProperties: false } },
+  { name: 'submit_order', description: 'Submit a customer-confirmed pickup or delivery order. On inbound calls use the verified Vapi caller ID automatically; do not ask the customer to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly. Collect the promised time when supplied and pass scheduled_delivery_at as ISO 8601 with New York timezone. For linked follow-up bills, preserve the original scheduled time. The order is stored and confirmed in D1; D1 is the only order system of record.', parameters: { type: 'object', properties: { items: { type: 'array', minItems: 1, items: { type: 'object', required: ['sku', 'quantity'], properties: { sku: { type: 'string' }, quantity: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } }, notes: { type: 'string' }, order_type: { type: 'string', enum: ['pickup', 'delivery'] }, customer_name: { type: 'string' }, customer_phone: { type: 'string' }, delivery_address: { type: 'string' }, scheduled_delivery_at: { type: 'string', description: 'Customer-confirmed pickup or delivery time in ISO 8601 with America/New_York offset. Preserve this for linked follow-up orders.' }, customer_confirmed: { type: 'boolean' }, related_order_reference: { type: 'string' }, deliver_with_original: { type: 'boolean' } }, required: ['customer_name', 'order_type', 'items', 'customer_confirmed'], additionalProperties: false } },
   { name: 'request_order_change', description: 'Use the verified inbound caller ID automatically; do not ask the customer to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly. 0-5 minutes: replace the complete order after customer confirmation. 5-20 minutes: only add items to the existing bill after confirmation; no cancellation or removals. After 20 minutes: original bill is locked; offer a separate linked order delivered with the original.', parameters: { type: 'object', properties: { customer_phone: { type: 'string' }, order_reference: { type: 'string' }, requested_changes: { type: 'string' }, items: { type: 'array', items: { type: 'object', required: ['sku', 'quantity'], properties: { sku: { type: 'string' }, quantity: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false } }, customer_confirmed: { type: 'boolean' }, customer_decision: { type: 'string', enum: ['yes', 'no'] } }, required: ['order_reference', 'requested_changes'], additionalProperties: false } },
   { name: 'check_order_status', description: 'Verify the order reference using the verified inbound caller ID automatically; do not ask the customer to repeat their phone number. customer_phone may be omitted only for inbound Vapi calls, where the Worker supplies verified caller ID; non-call requests must provide it explicitly. Automatically call the manager for the latest order status, keep the customer with the AI and return the manager reply when available.', parameters: { type: 'object', properties: { customer_phone: { type: 'string' }, order_reference: { type: 'string' } }, required: ['order_reference'], additionalProperties: false } },
   { name: 'get_business_hours', description: 'Return business hours, time zone and reservation cutoff.', parameters: { type: 'object', properties: {}, required: [], additionalProperties: false } },
@@ -3854,39 +3171,7 @@ async function handleAdmin(request, env, url, path) {
     await audit(env, tenantId, 'client_dashboard_token_revoked', {});
     return json(request, env, { ok: true, tenant_id: tenantId, token_revoked: true });
   }
-  if (path === '/admin/retry-order-pos') {
-    const orderReference = clean(body.order_reference || body.order_id || '', 100);
-    if (!orderReference) throw new AppError('order_reference is required.', 'order_reference_required', 400);
-    const order = await env.DB.prepare(
-      'SELECT `order_id`, `status` FROM `orders` WHERE `tenant_id` = ? AND (`order_id` = ? OR `id` = ?) LIMIT 1'
-    ).bind(tenantId, orderReference, orderReference).first();
-    if (!order) throw new AppError('Order not found for this tenant.', 'order_not_found', 404);
-    if (['cancelled', 'canceled'].includes(norm(order.status))) {
-      throw new AppError('A cancelled order cannot be sent to Zoho POS.', 'cancelled_order_not_retryable', 409);
-    }
-    if (!env.ORDER_WORKFLOW || typeof env.ORDER_WORKFLOW.create !== 'function') {
-      throw new AppError('Order processing Workflow binding is unavailable.', 'workflow_binding_missing', 503);
-    }
-    const workflowId = 'order-retry-' + clean(order.order_id || orderReference, 40).toLowerCase() + '-' + makeId(6).toLowerCase();
-    await updateOrderStatus(env, tenantId, order.order_id || orderReference, 'pending_pos_sync');
-    try {
-      await env.ORDER_WORKFLOW.create({
-        id: workflowId,
-        params: { tenant_id: tenantId, order_id: order.order_id || orderReference, workflow_owner: workflowId }
-      });
-    } catch (err) {
-      await updateOrderStatus(env, tenantId, order.order_id || orderReference, 'workflow_start_failed');
-      throw new AppError('Could not start the Zoho POS retry workflow: ' + clean(err?.message || 'Workflow error', 140),
-        'workflow_start_failed', 503);
-    }
-    await audit(env, tenantId, 'manual_zoho_pos_retry_started', {
-      order_id: order.order_id || orderReference, workflow_id: workflowId
-    });
-    return json(request, env, {
-      ok: true, tenant_id: tenantId, order_reference: order.order_id || orderReference,
-      workflow_id: workflowId, status: 'pending_pos_sync'
-    });
-  }
+
 async function configureVapiAssistantEvents(env, tenantId, requestOrigin) {
   const apiKey = envValue(env, ENV_KEYS.vapiApiKey);
   const assistantId = envValue(env, ENV_KEYS.vapiAssistantId);
@@ -3977,64 +3262,10 @@ async function configureVapiAssistantEvents(env, tenantId, requestOrigin) {
     const result = await syncAndReplaceD1Menu(env, tenantId);
     return json(request, env, { ok: true, result });
   }
-  if (path === '/admin/zoho-item-map-preview') {
-    const report = await buildZohoMenuMappingReport(env, tenantId);
-    await audit(env, tenantId, 'zoho_item_mapping_previewed', {
-      local_menu_count: report.local_menu_count, exact_matches: report.exact_matches, needs_attention: report.needs_attention
-    });
-    return json(request, env, { ok: true, ...report });
-  }
-  if (path === '/admin/zoho-item-map-apply') {
-    const report = await buildZohoMenuMappingReport(env, tenantId);
-    const applied = await applyZohoMenuMapping(env, tenantId, report);
-    await audit(env, tenantId, 'zoho_item_mapping_auto_applied', {
-      applied_now: applied.applied_now, exact_matches: applied.exact_matches, needs_attention: applied.needs_attention
-    });
-    return json(request, env, {
-      ok: true, ...applied,
-      rule: 'Only unique active Zoho SKU matches with exact price_cents were written. Existing conflicting IDs, duplicates and price mismatches were not changed.'
-    });
-  }
-  if (path === '/admin/map-menu-pos-items') {
-    await ensureSchema(env);
-    if (!Array.isArray(body.items) || !body.items.length || body.items.length > MAX_MENU_ROWS) {
-      throw new AppError('items must be a non-empty array with no more than ' + MAX_MENU_ROWS + ' rows.', 'invalid_menu_mapping_rows', 400);
-    }
-    const columns = await getColumns(env, 'menu_items');
-    const scopeColumn = findColumn(columns, TENANT_COLUMNS);
-    const skuColumn = findColumn(columns, ['sku', 'id', 'menu_item_id']);
-    const posColumn = findColumn(columns, ['pos_variant_id', 'zoho_item_id', 'pos_item_id']);
-    if (!scopeColumn || !skuColumn || !posColumn) throw new AppError('D1 menu_items table is missing SKU or POS mapping columns.', 'menu_mapping_schema_incomplete', 500);
-    const updates = [];
-    const validSkus = [];
-    const invalid = [];
-    for (const row of body.items) {
-      const sku = clean(row?.sku || '', 80);
-      const posId = String(row?.pos_variant_id ?? row?.zoho_item_id ?? '').trim();
-      if (!sku || !/^[0-9]{1,24}$/.test(posId)) {
-        invalid.push({ sku: sku || null, reason: 'A SKU and a numeric Zoho POS item ID are required.' });
-        continue;
-      }
-      validSkus.push(sku);
-      updates.push(env.DB.prepare(
-        'UPDATE `menu_items` SET ' + q(posColumn) + ' = ? WHERE ' + q(scopeColumn) + ' = ? AND LOWER(' + q(skuColumn) + ') = LOWER(?)'
-      ).bind(posId, tenantId, sku));
-    }
-    const results = updates.length ? await env.DB.batch(updates) : [];
-    const mapped = results.reduce((sum, result) => sum + Number(result.meta?.changes || 0), 0);
-    const notFound = results.map((result, index) => Number(result.meta?.changes || 0) === 0 ? validSkus[index] : null).filter(Boolean);
-    await audit(env, tenantId, 'zoho_menu_item_mapping_updated', { mapped, invalid_rows: invalid.length, sku_not_found: notFound.length });
-    return json(request, env, { ok: true, tenant_id: tenantId, mapped, unmatched_skus: notFound, invalid_rows: invalid,
-      note: 'Only supplied numeric IDs were saved. No Zoho IDs were generated or guessed.' });
-  }
   if (path === '/admin/purge-60-days') {
     const result = await run60DayDataPurge(env);
     await audit(env, tenantId, 'manual_purge', { purgedRecords: result.purgedRecords });
     return json(request, env, { ok: true, result });
-  }
-  if (path === '/admin/zoho-token') {
-    await getZohoAccessToken(env, tenantId);
-    return json(request, env, { ok: true, tenant_id: tenantId, token_available: true });
   }
   if (path === '/admin/tenant-status') {
     const status = norm(body.status || '');
@@ -4147,14 +3378,6 @@ async function handleFetch(request, env, ctx) {
         manager_dashboard_auth_configured: Boolean(envValue(env, ENV_KEYS.managerDashboardToken)),
         manager_phones_configured: resolvePhones(env, 'manager').length,
         business_phones_configured: resolvePhones(env, 'business').length,
-        zoho_pos_configured: Boolean(
-          envValue(env, ENV_KEYS.zohoClientId) &&
-          envValue(env, ENV_KEYS.zohoClientSecret) &&
-          envValue(env, ENV_KEYS.zohoRefreshToken) &&
-          envValue(env, ENV_KEYS.zohoOrganization) &&
-          envValue(env, ENV_KEYS.zohoCustomer)
-        ),
-        zoho_item_id_map_env_configured: Boolean(envValue(env, ENV_KEYS.zohoItemIdMap)),
         google_calendar_configured: googleCalendarState(env).configured,
         google_calendar_partially_configured: googleCalendarState(env).partially_configured,
         notification_webhook_configured: Boolean(envValue(env, ENV_KEYS.webhookUrl))
