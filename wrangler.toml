@@ -35,7 +35,6 @@ crons = ["17 10 * * *"]
 
 [previews.vars]
 BUSINESS_PHONE = "+923250904631"
-ZOHO_CUSTOMER_ID = "943262535"
 
 [[previews.d1_databases]]
 binding = "DB"
