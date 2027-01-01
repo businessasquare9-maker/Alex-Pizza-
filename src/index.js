@@ -67,6 +67,8 @@ const ENV_KEYS = {
   signalwireProject: ['SIGNALWIRE_PROJECT_ID'],
   signalwireToken: ['SIGNALWIRE_API_TOKEN'],
   signalwireSpace: ['SIGNALWIRE_SPACE_URL'],
+  signalwireSigningKey: ['SIGNALWIRE_SIGNING_KEY'],
+  signalwireStatusCallbackUrl: ['SIGNALWIRE_STATUS_CALLBACK_URL'],
   managerChannel: ['MANAGER_CHANNEL'],
   googleClientId: ['GOOGLE_CLIENT_ID'],
   googleClientSecret: ['GOOGLE_CLIENT_SECRET'],
@@ -1546,7 +1548,7 @@ function signalwireConfig(env) {
   const token = envValue(env, ENV_KEYS.signalwireToken);
   const space = envValue(env, ENV_KEYS.signalwireSpace).replace(/^https?:[/][/]/i, '').replace(/[/].*$/, '');
   if (!project || !token || !space) return null;
-  return { project, token, space };
+  return { project, token, space, signingKey: envValue(env, ENV_KEYS.signalwireSigningKey) };
 }
 function signalWireAddress(value, channel) {
   const number = normalizePhone(value || '');
@@ -1559,17 +1561,25 @@ async function deliverViaSignalWire(env, payload) {
   const channel = clean(payload.channel || 'sms', 40);
   const from = signalWireAddress(payload.from, channel);
   const to = signalWireAddress(payload.to, channel);
-  if (!from) return { delivered: false, skipped: false, provider: 'signalwire', error: 'signalwire_sender_missing' };
-  if (!to) return { delivered: false, skipped: false, provider: 'signalwire', error: 'recipient_invalid' };
+  if (!from) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'signalwire_sender_missing' };
+  if (!to) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'recipient_invalid' };
+  if (!sw.signingKey) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'signalwire_signing_key_missing' };
+  const callbackBase = envValue(env, ENV_KEYS.signalwireStatusCallbackUrl) || 'https://calling-agent-api.businessasquare9.workers.dev/signalwire/status';
+  const callbackUrl = new URL(assertHttpsUrl(callbackBase, 'signalwire_status_callback_url_invalid'));
+  callbackUrl.searchParams.set('tenant_id', clean(payload.tenant_id || DEFAULT_TENANT, 64));
+  callbackUrl.searchParams.set('notification_id', clean(payload.notification_id || '', 100));
   const form = new URLSearchParams();
   form.set('To', to); form.set('From', from); form.set('Body', payload.message);
+  form.set('StatusCallback', callbackUrl.toString());
   const response = await fetchWithTimeout(
     'https://' + sw.space + '/api/laml/2010-04-01/Accounts/' + encodeURIComponent(sw.project) + '/Messages.json',
     { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Basic ' + btoa(sw.project + ':' + sw.token) }, body: form.toString() },
     8000
   );
   let data = {}; try { data = await response.json(); } catch {}
-  return { delivered: response.ok, skipped: false, provider: 'signalwire', provider_status: response.status, provider_message_id: data.sid || null,
+  return { accepted: response.ok, delivered: false, skipped: false, retryable: !response.ok, provider: 'signalwire',
+    provider_status: clean(data.status || (response.ok ? 'queued' : 'rejected'), 40), provider_http_status: response.status,
+    provider_message_id: data.sid || data.message_sid || null, callback_configured: true,
     error: response.ok ? undefined : redact(clean(data.message || data.error_message || 'signalwire_error', 160)) };
 }
 async function deliverNotification(env, payload) {
@@ -1582,7 +1592,7 @@ async function deliverNotification(env, payload) {
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = 'Bearer ' + token;
   const response = await fetchWithTimeout(url, { method: 'POST', headers, body: JSON.stringify({ ...payload, sent_at: nowIso() }) }, 8000);
-  return { delivered: response.ok, skipped: false, provider: 'webhook', provider_status: response.status };
+  return { accepted: response.ok, delivered: false, skipped: false, retryable: !response.ok, provider: 'webhook', provider_status: response.status };
 }
 async function queueNotification(env, tenantId, options) {
   await ensureSchema(env);
@@ -1616,13 +1626,14 @@ async function queueNotification(env, tenantId, options) {
   let delivery;
   try {
     delivery = await deliverNotification(env, payload);
-    const status = delivery.skipped ? 'queued' : (delivery.delivered ? 'sent_to_provider' : 'provider_rejected');
-    await setNotificationStatus(env, tenantId, id, status);
+    const accepted = delivery.accepted === true || delivery.delivered === true;
+    const status = delivery.skipped ? 'queued' : (accepted ? (delivery.provider_status === 'queued' ? 'provider_queued' : 'sent_to_provider') : 'provider_rejected');
+    await setNotificationStatus(env, tenantId, id, status, delivery.provider_message_id);
   } catch (err) {
     delivery = { delivered: false, skipped: false, error: clean(publicError(err).error, 160) };
     await setNotificationStatus(env, tenantId, id, 'provider_error');
   }
-  if (!delivery.delivered && env.NOTIFICATION_WORKFLOW && typeof env.NOTIFICATION_WORKFLOW.create === 'function') {
+  if (!delivery.accepted && !delivery.delivered && delivery.retryable !== false && env.NOTIFICATION_WORKFLOW && typeof env.NOTIFICATION_WORKFLOW.create === 'function') {
     try {
       await env.NOTIFICATION_WORKFLOW.create({
         id: 'notification-' + id.toLowerCase(),
@@ -2879,6 +2890,59 @@ async function handleToolCatalog(request, env, tenantId) {
 }
 
 // ===== BLOCK 10/10: Router, admin endpoints, cron and export =====
+async function validateSignalWireCompatSignature(request, rawBody, signingKey) {
+  const signature = request.headers.get('x-signalwire-signature') || request.headers.get('x-twilio-signature') || '';
+  if (!signature || !signingKey) return false;
+  const params = [...new URLSearchParams(rawBody).entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const signedPayload = request.url + params.map(([key, value]) => key + value).join('');
+  const cryptoKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(signingKey),
+    { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+  const digest = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoKey, new TextEncoder().encode(signedPayload)));
+  let binary = '';
+  for (const byte of digest) binary += String.fromCharCode(byte);
+  return secureEqual(signature, btoa(binary));
+}
+
+async function handleSignalWireStatusCallback(request, env, url) {
+  const blocked = requireMethod(request, env, 'POST');
+  if (blocked) return blocked;
+  const signingKey = envValue(env, ENV_KEYS.signalwireSigningKey);
+  if (!signingKey) throw new AppError('SignalWire status callback signing key is not configured.', 'signalwire_signing_key_missing', 503);
+  const rawBody = await request.text();
+  if (new TextEncoder().encode(rawBody).length > MAX_BODY_BYTES) throw new AppError('SignalWire callback body is too large.', 'body_too_large', 413);
+  if (!(await validateSignalWireCompatSignature(request, rawBody, signingKey))) {
+    throw new AppError('SignalWire callback signature is invalid.', 'signalwire_callback_signature_invalid', 403);
+  }
+  const form = new URLSearchParams(rawBody);
+  const tenantId = validateTenant(url.searchParams.get('tenant_id'));
+  const notificationId = clean(url.searchParams.get('notification_id') || '', 100);
+  const messageSid = clean(form.get('MessageSid') || form.get('SmsSid') || form.get('MessageSid') || '', 200);
+  const providerStatus = norm(form.get('MessageStatus') || form.get('SmsStatus') || form.get('status') || '');
+  const statusMap = { queued: 'queued', sending: 'sending', sent: 'sent', delivered: 'delivered', undelivered: 'undelivered', failed: 'failed' };
+  const status = statusMap[providerStatus];
+  if (!notificationId || !messageSid || !status) throw new AppError('SignalWire callback is missing notification ID, message ID or a supported status.', 'signalwire_callback_payload_invalid', 400);
+  await ensureSchema(env);
+  const row = await env.DB.prepare(
+    'SELECT `notification_id`, `id`, `provider_message_id`, `metadata` FROM `notifications` WHERE `tenant_id` = ? AND (`notification_id` = ? OR `id` = ?) LIMIT 1'
+  ).bind(tenantId, notificationId, notificationId).first();
+  if (!row) throw new AppError('Notification record was not found for this SignalWire callback.', 'notification_not_found', 404);
+  if (row.provider_message_id && row.provider_message_id !== messageSid) {
+    throw new AppError('SignalWire message ID does not match the notification record.', 'signalwire_message_id_mismatch', 409);
+  }
+  let metadata = {};
+  try { metadata = JSON.parse(row.metadata || '{}'); } catch {}
+  metadata = { ...(metadata && typeof metadata === 'object' ? metadata : {}), signalwire: {
+    status: providerStatus, error_code: clean(form.get('ErrorCode') || '', 80) || null,
+    error_message: redact(clean(form.get('ErrorMessage') || '', 200)) || null,
+    callback_at: nowIso()
+  } };
+  await env.DB.prepare(
+    "UPDATE `notifications` SET `status` = CASE WHEN `status` IN ('delivered','failed','undelivered') AND ? NOT IN ('delivered','failed','undelivered') THEN `status` ELSE ? END, `provider_message_id` = ?, `metadata` = ? WHERE `tenant_id` = ? AND (`notification_id` = ? OR `id` = ?)"
+  ).bind(status, status, messageSid, JSON.stringify(metadata).slice(0, 4000), tenantId, notificationId, notificationId).run();
+  await audit(env, tenantId, 'signalwire_message_status', { notification_id: notificationId, provider_message_id: messageSid, status });
+  return json(request, env, { ok: true, tenant_id: tenantId, notification_id: notificationId, provider_message_id: messageSid, status });
+}
+
 async function handleVapiEvents(request, env, tenantId) {
   await requireToolAuth(request, env);
   const blocked = requireMethod(request, env, 'POST');
@@ -3372,6 +3436,7 @@ async function handleFetch(request, env, ctx) {
         db_configured: Boolean(env?.DB),
         order_workflow_configured: Boolean(env?.ORDER_WORKFLOW),
         signalwire_configured: Boolean(signalwireConfig(env)),
+        signalwire_callbacks_configured: Boolean(envValue(env, ENV_KEYS.signalwireSigningKey)),
         message_delivery: deliveryMode(env),
         tool_auth_configured: Boolean(envValue(env, ENV_KEYS.toolSecret)),
         admin_auth_configured: Boolean(envValue(env, ENV_KEYS.adminToken)),
@@ -3383,6 +3448,8 @@ async function handleFetch(request, env, ctx) {
         notification_webhook_configured: Boolean(envValue(env, ENV_KEYS.webhookUrl))
       });
     }
+
+    if (path === '/signalwire/status') return await handleSignalWireStatusCallback(request, env, url);
 
     if (path === '/manager' && request.method === 'GET') {
       return new Response(managerDashboardHtml(), { status: 200, headers: { ...responseHeaders(request, env), 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'" } });
@@ -3586,8 +3653,8 @@ export class NotificationDeliveryWorkflow extends WorkflowEntrypoint {
           'SELECT * FROM `notifications` WHERE `tenant_id` = ? AND (`notification_id` = ? OR `id` = ?) LIMIT 1'
         ).bind(tenantId, notificationId, notificationId).first();
         if (!row) return { done: true, reason: 'notification_not_found' };
-        if (['sent_to_provider', 'delivered', 'sent'].includes(norm(row.status))) {
-          return { done: true, reason: 'already_sent' };
+        if (['provider_queued', 'sent_to_provider', 'delivered', 'sent'].includes(norm(row.status))) {
+          return { done: true, reason: 'already_accepted_by_provider' };
         }
         const metadataRaw = row.metadata || '{}';
         let metadata = {};
@@ -3601,13 +3668,14 @@ export class NotificationDeliveryWorkflow extends WorkflowEntrypoint {
           message: row.message || '', metadata
         };
         const delivery = await deliverNotification(this.env, payload);
-        if (delivery?.delivered) {
-          await setNotificationStatus(this.env, tenantId, notificationId, 'sent_to_provider', delivery.provider_message_id);
-          return { done: true, delivered: true, provider: delivery.provider || 'configured_provider' };
+        if (delivery?.accepted || delivery?.delivered) {
+          const status = delivery.provider_status === 'queued' ? 'provider_queued' : 'sent_to_provider';
+          await setNotificationStatus(this.env, tenantId, notificationId, status, delivery.provider_message_id);
+          return { done: true, accepted: true, delivered: false, provider: delivery.provider || 'configured_provider', status };
         }
         await setNotificationStatus(this.env, tenantId, notificationId,
-          delivery?.skipped ? 'queued' : 'provider_error');
-        return { done: false, skipped: Boolean(delivery?.skipped), error: clean(delivery?.error || delivery?.reason || 'provider_not_confirmed', 160) };
+          delivery?.skipped ? 'queued' : (delivery?.retryable === false ? 'configuration_error' : 'provider_error'), delivery?.provider_message_id);
+        return { done: delivery?.retryable === false, skipped: Boolean(delivery?.skipped), error: clean(delivery?.error || delivery?.reason || 'provider_not_confirmed', 160) };
       });
       if (result?.done) return { ok: true, tenant_id: tenantId, notification_id: notificationId, ...result, attempts: attempt };
     }
