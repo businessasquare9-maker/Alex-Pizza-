@@ -1534,8 +1534,9 @@ async function setNotificationStatus(env, tenantId, notificationId, status, prov
     const statusColumn = findColumn(columns, ['status']);
     const providerColumn = findColumn(columns, ['provider_message_id', 'provider_id']);
     if (!scopeColumn || !idColumn || !statusColumn) return;
-    const set = [`${q(statusColumn)} = ?`];
-    const params = [status];
+    const statusSql = q(statusColumn);
+    const set = [`${statusSql} = CASE WHEN ${statusSql} IN ('delivered','failed','undelivered') AND ? NOT IN ('delivered','failed','undelivered') THEN ${statusSql} ELSE ? END`];
+    const params = [status, status];
     if (providerColumn && providerMessageId) { set.push(`${q(providerColumn)} = ?`); params.push(clean(providerMessageId, 200)); }
     params.push(tenantId, notificationId);
     await env.DB.prepare(
