@@ -1671,7 +1671,7 @@ async function dispatchOrderReceipt(env, tenantId, order, customerPhone) {
   const receipt = buildReceiptText(order);
   let manager = { queued: 0, reason: 'manager_phone_unavailable' };
   try {
-    manager = await queueRoleNotification(env, tenantId, 'manager', 'POS ORDER: ' + receipt, 'whatsapp_manager_pos');
+    manager = await queueRoleNotification(env, tenantId, 'manager', 'NEW ORDER: ' + receipt, 'whatsapp_manager_pos');
   } catch (err) {
     manager = { queued: 0, reason: clean(err?.code || 'notification_failed', 80) };
   }
@@ -1891,7 +1891,7 @@ async function submitOrder(env, tenantId, args, ctx) {
   const toolCallId = clean(args.__tool_call_id || '', 120);
   if (toolCallId) {
     const existing = await env.DB.prepare('SELECT `order_id`, `status`, `total`, `currency` FROM `orders` WHERE `tenant_id` = ? AND `tool_call_id` = ? LIMIT 1').bind(tenantId, toolCallId).first();
-    if (existing) return { ok: true, order_id: existing.order_id, status: existing.status, total: Number(existing.total || 0), currency: existing.currency || CURRENCY, idempotent_replay: true, zoho_pos: 'status_from_existing_order' };
+    if (existing) return { ok: true, order_id: existing.order_id, status: existing.status, total: Number(existing.total || 0), currency: existing.currency || CURRENCY, idempotent_replay: true, system_of_record: 'D1' };
   }
   const callerRef = await callerFingerprint(env, customerPhone);
   const repeat = await detectRepeatCaller(env, tenantId, customerPhone, args.call_purpose || 'New order submission', clean(args.__call_id || '', 120));
@@ -2095,7 +2095,7 @@ async function requestOrderChange(env, tenantId, args) {
       updatedReceipt = { status: 'dispatch_error', error: clean(publicError(err).error, 160) };
     }
     const posSync = await enqueueOrderPosSync(env, tenantId, orderId, 'addition_5_to_20_minutes');
-    return { ok: true, additions_applied: true, updated_receipt: updatedReceipt, pos_sync: posSync, original_order_unchanged: false,
+    return { ok: true, additions_applied: true, updated_receipt: updatedReceipt, d1_persistence: posSync, original_order_unchanged: false,
       order_id: orderId, total: newTotal, currency: CURRENCY, item_count: combinedItems.length,
       status: 'additions_applied_to_original_bill',
       message_for_assistant: 'The additional items were added to the original bill. Cancellation is not allowed after the first 5 minutes. The updated bill is saved in D1; the manager has been notified.' };
@@ -2156,7 +2156,7 @@ async function requestOrderChange(env, tenantId, args) {
     updatedReceipt = { status: 'dispatch_error', error: clean(publicError(err).error, 160) };
   }
   const posSync = await enqueueOrderPosSync(env, tenantId, orderId, 'full_edit_0_to_5_minutes');
-  return { ok: true, change_applied: true, updated_receipt: updatedReceipt, pos_sync: posSync, order_id: orderId,
+  return { ok: true, change_applied: true, updated_receipt: updatedReceipt, d1_persistence: posSync, order_id: orderId,
     total, currency: CURRENCY, item_count: priced.length, status: 'updated_within_policy',
     message_for_assistant: 'The complete revised order was saved atomically within the first 5 minutes. The manager and customer receipt dispatch were initiated. The updated bill is saved in D1 and the manager has been notified.' };
 }
