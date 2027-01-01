@@ -1563,14 +1563,17 @@ async function deliverViaSignalWire(env, payload) {
   const to = signalWireAddress(payload.to, channel);
   if (!from) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'signalwire_sender_missing' };
   if (!to) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'recipient_invalid' };
-  if (!sw.signingKey) return { accepted: false, delivered: false, skipped: false, retryable: false, provider: 'signalwire', error: 'signalwire_signing_key_missing' };
-  const callbackBase = envValue(env, ENV_KEYS.signalwireStatusCallbackUrl) || 'https://calling-agent-api.businessasquare9.workers.dev/signalwire/status';
-  const callbackUrl = new URL(assertHttpsUrl(callbackBase, 'signalwire_status_callback_url_invalid'));
-  callbackUrl.searchParams.set('tenant_id', clean(payload.tenant_id || DEFAULT_TENANT, 64));
-  callbackUrl.searchParams.set('notification_id', clean(payload.notification_id || '', 100));
   const form = new URLSearchParams();
   form.set('To', to); form.set('From', from); form.set('Body', payload.message);
-  form.set('StatusCallback', callbackUrl.toString());
+  let callbackConfigured = false;
+  if (sw.signingKey) {
+    const callbackBase = envValue(env, ENV_KEYS.signalwireStatusCallbackUrl) || 'https://calling-agent-api.businessasquare9.workers.dev/signalwire/status';
+    const callbackUrl = new URL(assertHttpsUrl(callbackBase, 'signalwire_status_callback_url_invalid'));
+    callbackUrl.searchParams.set('tenant_id', clean(payload.tenant_id || DEFAULT_TENANT, 64));
+    callbackUrl.searchParams.set('notification_id', clean(payload.notification_id || '', 100));
+    form.set('StatusCallback', callbackUrl.toString());
+    callbackConfigured = true;
+  }
   const response = await fetchWithTimeout(
     'https://' + sw.space + '/api/laml/2010-04-01/Accounts/' + encodeURIComponent(sw.project) + '/Messages.json',
     { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: 'Basic ' + btoa(sw.project + ':' + sw.token) }, body: form.toString() },
@@ -1579,7 +1582,7 @@ async function deliverViaSignalWire(env, payload) {
   let data = {}; try { data = await response.json(); } catch {}
   return { accepted: response.ok, delivered: false, skipped: false, retryable: !response.ok, provider: 'signalwire',
     provider_status: clean(data.status || (response.ok ? 'queued' : 'rejected'), 40), provider_http_status: response.status,
-    provider_message_id: data.sid || data.message_sid || null, callback_configured: true,
+    provider_message_id: data.sid || data.message_sid || null, callback_configured: callbackConfigured,
     error: response.ok ? undefined : redact(clean(data.message || data.error_message || 'signalwire_error', 160)) };
 }
 async function deliverNotification(env, payload) {
