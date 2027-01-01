@@ -3468,18 +3468,58 @@ async function executeToolCall(env, tenantId, call, index, ctx) {
     return toolResult(callId, publicError(err));
   }
 }
+async function tenantPrimaryColumn(env) {
+  const columns = await getColumns(env, 'tenants');
+  const primary = columns.find(column => Number(column.pk || 0) > 0);
+  const scope = primary?.name || findColumn(columns, ['tenant_id', 'id', 'client_id', 'business_id', 'restaurant_id']);
+  if (!scope) throw new AppError('Tenants table has no supported tenant key.', 'tenant_key_missing', 500);
+  return { columns, scope };
+}
+async function getTenantRecord(env, tenantId) {
+  const { columns, scope } = await tenantPrimaryColumn(env);
+  const fields = ['status', 'suspended_reason', 'name', 'timezone', 'active', 'dashboard_token_hash', 'dashboard_token_created_at'];
+  const selected = [q(scope) + ' AS tenant_id', ...fields.filter(field => columns.some(column => column.name === field)).map(q)];
+  return await env.DB.prepare(
+    'SELECT ' + selected.join(', ') + ' FROM `tenants` WHERE ' + q(scope) + ' = ? LIMIT 1'
+  ).bind(tenantId).first();
+}
+async function upsertTenantRecord(env, tenantId, values = {}) {
+  const { columns, scope } = await tenantPrimaryColumn(env);
+  const data = { [scope]: tenantId };
+  for (const [key, value] of Object.entries(values)) {
+    const column = findColumn(columns, [key]);
+    if (column && value !== undefined) data[column] = value;
+  }
+  const keys = Object.keys(data);
+  const updates = keys.filter(key => key !== scope);
+  const sql = 'INSERT INTO `tenants` (' + keys.map(q).join(', ') + ') VALUES (' +
+    keys.map(() => '?').join(', ') + ') ON CONFLICT(' + q(scope) + ') ' +
+    (updates.length ? 'DO UPDATE SET ' + updates.map(key => q(key) + ' = excluded.' + q(key)).join(', ') : 'DO NOTHING');
+  await env.DB.prepare(sql).bind(...keys.map(key => data[key])).run();
+}
+async function updateTenantRecord(env, tenantId, values = {}) {
+  const { columns, scope } = await tenantPrimaryColumn(env);
+  const data = {};
+  for (const [key, value] of Object.entries(values)) {
+    const column = findColumn(columns, [key]);
+    if (column) data[column] = value;
+  }
+  const keys = Object.keys(data);
+  if (!keys.length) return;
+  await env.DB.prepare(
+    'UPDATE `tenants` SET ' + keys.map(key => q(key) + ' = ?').join(', ') + ' WHERE ' + q(scope) + ' = ?'
+  ).bind(...keys.map(key => data[key]), tenantId).run();
+}
 async function ensureTenantRecord(env, tenantId) {
   await ensureSchema(env);
-  let tenant = await env.DB.prepare(
-    'SELECT `tenant_id`, `status`, `suspended_reason` FROM `tenants` WHERE `tenant_id` = ? LIMIT 1'
-  ).bind(tenantId).first();
+  let tenant = await getTenantRecord(env, tenantId);
   if (!tenant && tenantId === DEFAULT_TENANT) {
-    await env.DB.prepare(
-      'INSERT OR IGNORE INTO `tenants` (`tenant_id`, `name`, `timezone`, `status`, `created_at`, `updated_at`) VALUES (?, ?, ?, ?, ?, ?)'
-    ).bind(tenantId, 'Alex Pizza NYC', TIME_ZONE_DEFAULT, 'active', nowIso(), nowIso()).run();
-    tenant = await env.DB.prepare(
-      'SELECT `tenant_id`, `status`, `suspended_reason` FROM `tenants` WHERE `tenant_id` = ? LIMIT 1'
-    ).bind(tenantId).first();
+    const stamp = nowIso();
+    await upsertTenantRecord(env, tenantId, {
+      name: 'Alex Pizza NYC', timezone: TIME_ZONE_DEFAULT, status: 'active',
+      active: 1, created_at: stamp, updated_at: stamp
+    });
+    tenant = await getTenantRecord(env, tenantId);
   }
   if (!tenant) throw new AppError('Tenant is not provisioned.', 'tenant_not_provisioned', 403);
   return tenant;
@@ -3608,8 +3648,9 @@ async function authenticateClientDashboard(request, env) {
   const token = bearerOrHeader(request, ['x-client-dashboard-token']);
   if (!token) throw new AppError('Client dashboard token is required.', 'client_dashboard_auth_required', 401);
   const digest = await hashSecret(token);
+  const { scope } = await tenantPrimaryColumn(env);
   const tenant = await env.DB.prepare(
-    'SELECT `tenant_id`, `status` FROM `tenants` WHERE `dashboard_token_hash` = ? LIMIT 1'
+    'SELECT ' + q(scope) + ' AS tenant_id, `status` FROM `tenants` WHERE `dashboard_token_hash` = ? LIMIT 1'
   ).bind(digest).first();
   if (!tenant) throw new AppError('Invalid client dashboard token.', 'unauthorized', 401);
   const tenantId = validateTenant(tenant.tenant_id);
@@ -3766,7 +3807,8 @@ async function handleAdmin(request, env, url, path) {
   const body = await readJson(request, env);
   if (path === '/admin/provider-overview') {
     await ensureSchema(env);
-    const tenants = await env.DB.prepare('SELECT `tenant_id`, `name`, `timezone`, `status`, `suspended_reason`, `created_at`, `updated_at` FROM `tenants` ORDER BY `created_at` DESC LIMIT 500').all();
+    const { scope } = await tenantPrimaryColumn(env);
+    const tenants = await env.DB.prepare('SELECT ' + q(scope) + ' AS tenant_id, `name`, `timezone`, `status`, `suspended_reason`, `created_at`, `updated_at` FROM `tenants` ORDER BY `created_at` DESC LIMIT 500').all();
     const usage = await env.DB.prepare('SELECT `tenant_id`, `month`, `total_minutes`, `total_seconds`, `last_call_at`, `status` FROM `monthly_call_usage` ORDER BY `month` DESC LIMIT 2000').all();
     const invoices = await env.DB.prepare('SELECT `tenant_id`, `invoice_id`, `billing_month`, `minutes`, `amount_due`, `amount_paid`, `status`, `due_at`, `created_at` FROM `invoices` ORDER BY `created_at` DESC LIMIT 2000').all();
     return json(request, env, { ok: true, tenants: tenants.results || [], monthly_usage: usage.results || [], invoices: invoices.results || [], exported_at: nowIso() });
@@ -3789,9 +3831,12 @@ async function handleAdmin(request, env, url, path) {
     const tenantTimeZone = clean(body.timezone || TIME_ZONE_DEFAULT, 64);
     const token = 'APC_' + makeId(48);
     const digest = await hashSecret(token);
-    await env.DB.prepare(
-      "INSERT INTO `tenants` (`tenant_id`, `name`, `timezone`, `status`, `dashboard_token_hash`, `dashboard_token_created_at`, `created_at`, `updated_at`) VALUES (?, ?, ?, 'active', ?, ?, ?, ?) ON CONFLICT(`tenant_id`) DO UPDATE SET `name` = excluded.`name`, `timezone` = excluded.`timezone`, `dashboard_token_hash` = excluded.`dashboard_token_hash`, `dashboard_token_created_at` = excluded.`dashboard_token_created_at`, `updated_at` = excluded.`updated_at`"
-    ).bind(tenantId, tenantName, tenantTimeZone, digest, nowIso(), nowIso(), nowIso()).run();
+    const stamp = nowIso();
+    await upsertTenantRecord(env, tenantId, {
+      name: tenantName, timezone: tenantTimeZone, status: 'active',
+      dashboard_token_hash: digest, dashboard_token_created_at: stamp,
+      created_at: stamp, updated_at: stamp
+    });
     await audit(env, tenantId, 'client_dashboard_token_issued', { issued_at: nowIso() });
     return json(request, env, {
       ok: true, tenant_id: tenantId, token,
@@ -3803,9 +3848,9 @@ async function handleAdmin(request, env, url, path) {
   if (path === '/admin/revoke-client-token') {
     const tenantId = adminTenant(request, url, body);
     await ensureSchema(env);
-    await env.DB.prepare(
-      'UPDATE `tenants` SET `dashboard_token_hash` = NULL, `dashboard_token_created_at` = NULL, `updated_at` = ? WHERE `tenant_id` = ?'
-    ).bind(nowIso(), tenantId).run();
+    await updateTenantRecord(env, tenantId, {
+      dashboard_token_hash: null, dashboard_token_created_at: null, updated_at: nowIso()
+    });
     await audit(env, tenantId, 'client_dashboard_token_revoked', {});
     return json(request, env, { ok: true, tenant_id: tenantId, token_revoked: true });
   }
@@ -3995,8 +4040,14 @@ async function configureVapiAssistantEvents(env, tenantId, requestOrigin) {
     const status = norm(body.status || '');
     if (!['active', 'suspended'].includes(status)) throw new AppError('status must be active or suspended.', 'invalid_tenant_status', 400);
     const reason = clean(body.reason || '', 500) || null;
-    await env.DB.prepare('INSERT INTO `tenants` (`tenant_id`, `name`, `timezone`, `status`, `suspended_reason`, `created_at`, `updated_at`) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(`tenant_id`) DO UPDATE SET `status` = excluded.`status`, `suspended_reason` = excluded.`suspended_reason`, `updated_at` = excluded.`updated_at`')
-      .bind(tenantId, tenantId === DEFAULT_TENANT ? 'Alex Pizza NYC' : tenantId, TIME_ZONE_DEFAULT, status, status === 'suspended' ? reason : null, nowIso(), nowIso()).run();
+    const stamp = nowIso();
+    await upsertTenantRecord(env, tenantId, {
+      name: tenantId === DEFAULT_TENANT ? 'Alex Pizza NYC' : tenantId,
+      timezone: TIME_ZONE_DEFAULT, status,
+      suspended_reason: status === 'suspended' ? reason : null,
+      active: status === 'active' ? 1 : 0,
+      created_at: stamp, updated_at: stamp
+    });
     await audit(env, tenantId, 'tenant_status_changed', { status, reason });
     return json(request, env, { ok: true, tenant_id: tenantId, status });
   }
@@ -4176,11 +4227,12 @@ async function suspendOverdueInvoiceTenants(env) {
   const suspended = [];
   for (const row of overdue.results || []) {
     const tenantId = validateTenant(row.tenant_id);
-    const tenant = await env.DB.prepare('SELECT `status`, `suspended_reason` FROM `tenants` WHERE `tenant_id` = ? LIMIT 1').bind(tenantId).first();
+    const tenant = await getTenantRecord(env, tenantId);
     if (!tenant || norm(tenant.status || 'active') !== 'active') continue;
     const reason = 'Suspended automatically: an invoice is past its due_at date and remains unpaid.';
-    await env.DB.prepare('UPDATE `tenants` SET `status` = ?, `suspended_reason` = ?, `updated_at` = ? WHERE `tenant_id` = ?')
-      .bind('suspended', reason, nowIso(), tenantId).run();
+    await updateTenantRecord(env, tenantId, {
+      status: 'suspended', active: 0, suspended_reason: reason, updated_at: nowIso()
+    });
     await audit(env, tenantId, 'tenant_suspended_overdue_invoice', { reason });
     suspended.push(tenantId);
   }
