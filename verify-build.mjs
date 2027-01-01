@@ -43,6 +43,10 @@ try {
   assert.equal(worker.resolveToolName('get_business_hours'), 'get_business_info');
   assert.equal(worker.resolveToolName('calculate_order_tool'), 'calculate_order_tool');
   assert.equal(worker.resolveToolName('check_order_status'), 'get_order_status');
+  assert.equal(worker.isVapiLifecycleEvent({ message: { type: 'status-update', status: 'in-progress' } }), true);
+  assert.equal(worker.isVapiLifecycleEvent({ message: { type: 'end-of-call-report' } }), true);
+  assert.equal(worker.isVapiLifecycleEvent({ message: { type: 'tool-calls', toolCallList: [] } }), false);
+  assert.equal(worker.isVapiLifecycleEvent({ message: { type: 'conversation-update' } }), false);
   assert.equal(worker.makeId(8).length, 8);
 
   // SignalWire Compatibility API callback signature: URL + sorted form parameters, HMAC-SHA1, Base64.
