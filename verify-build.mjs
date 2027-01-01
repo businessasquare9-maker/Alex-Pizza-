@@ -140,9 +140,10 @@ try {
   assert.match(source, /export class BookingCalendarWorkflow/);
   assert.match(source, /export class NotificationDeliveryWorkflow/);
   assert.match(source, /export class CallUsageWorkflow/);
-  assert.match(source, /claimOrderPosLock/);
-  assert.match(source, /releaseOrderPosLock/);
-  assert.match(source, /pos_sync_lock_owner/);
+  assert.match(source, /async function enqueueOrderPosSync/);
+  assert.match(source, /system_of_record: 'D1'/);
+  assert.doesNotMatch(source, /zoho/i);
+  assert.doesNotMatch(source, /pushOrderToZoho|listZohoPosItems|voidZohoSalesOrder/);
   // Exact seconds are recorded once when the call ends. Do not require
   // a per-minute Workflow.create call or write a D1 row every minute/second.
   assert.match(source, /async function recordCallMinutes/);
@@ -168,19 +169,12 @@ try {
   assert.match(source, /\/admin\/provider-overview/);
   assert.match(source, /\/admin\/tenant-status/);
 
-  assert.match(source, /async function listZohoPosItems/);
-  assert.match(source, /async function buildZohoMenuMappingReport/);
-  assert.match(source, /async function applyZohoMenuMapping/);
-  assert.match(source, /automatic_sku_mapping_attempted/);
-  assert.match(source, /price_override_required/);
-  assert.match(source, /sku_match_price_override/);
-  assert.match(source, /rate: roundMoney\(item\.unit_price \?\? item\.unitPrice\)/);
-  assert.match(source, /async function voidZohoSalesOrder/);
-  assert.match(source, /method: 'PUT'/);
-  assert.match(source, /\/status\/confirmed/);
-  assert.match(source, /\/status\/void/);
+  assert.match(source, /customer_order_confirmation: 'saved_and_confirmed_in_d1'/);
+  assert.match(source, /channel: 'sms'/);
+  assert.match(source, /role === 'manager' \? 'whatsapp'/);
+  assert.match(source, /timeZone: TIME_ZONE_DEFAULT/);
+  assert.doesNotMatch(source, /ZOHO_|zoho/i);
 
-  assert.match(source, /customer_order_confirmation: 'saved_independently_of_pos_status'/);
   assert.match(source, /dispatchOrderReceipt\(env, tenantId, order, customerPhone\)/);
   assert.match(source, /retry_exhausted/);
 
@@ -201,15 +195,15 @@ try {
     menu_price_cents_size_flavor: true,
     booking_capacity: '10 tables / 40 seats',
     order_policy: '0–5 edit/cancel; 5–20 additions only; over 20 linked new bill',
-    per_bill_pos_lock: true,
+    d1_only_order_processing: true,
     live_manager_status_call_and_complaint_transfer: true,
     exact_seconds_usage_at_call_end: true,
     monthly_usage_archive: true,
     sixty_day_retention: true,
     multi_tenant_client_and_provider_apis: true,
-    automatic_zoho_mapping_by_sku_and_price: true,
-    zoho_create_update_confirm_void: true,
-    receipt_independent_of_pos: true,
+    zoho_integration_removed: true,
+    d1_is_order_system_of_record: true,
+    customer_receipts_via_sms_and_manager_alerts_via_whatsapp: true,
     menu_rows_destroyed: false
   }, null, 2));
 } finally {
