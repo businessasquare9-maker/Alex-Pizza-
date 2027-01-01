@@ -3491,7 +3491,7 @@ async function upsertTenantRecord(env, tenantId, values = {}) {
     if (column && value !== undefined) data[column] = value;
   }
   const keys = Object.keys(data);
-  const updates = keys.filter(key => key !== scope);
+  const updates = keys.filter(key => key !== scope && key !== 'created_at');
   const sql = 'INSERT INTO `tenants` (' + keys.map(q).join(', ') + ') VALUES (' +
     keys.map(() => '?').join(', ') + ') ON CONFLICT(' + q(scope) + ') ' +
     (updates.length ? 'DO UPDATE SET ' + updates.map(key => q(key) + ' = excluded.' + q(key)).join(', ') : 'DO NOTHING');
